@@ -1,0 +1,32 @@
+{
+  "label": "baseline_2500tps",
+  "target_rps": 2500.0,
+  "seconds": 30.0,
+  "requests": 75000,
+  "ok": 74128,
+  "errors": 872,
+  "client_ms": {
+    "p50": 7.365,
+    "p95": 301.252,
+    "p99": 1053.688,
+    "p999": 1992.57,
+    "max": 2162.152
+  },
+  "server_ms": {
+    "p50": 0.669,
+    "p95": 19.792,
+    "p99": 36.349,
+    "p999": 113.631
+  },
+  "paths": {
+    "model": 27232,
+    "degraded": 46895,
+    "hard_rule": 1
+  },
+  "fallback_rate": 0.63263,
+  "decisions": {
+    "APPROVE": 73455,
+    "REVIEW": 469,
+    "DECLINE": 204
+  }
+}

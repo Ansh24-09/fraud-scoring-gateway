@@ -1,0 +1,73 @@
+"""Runtime configuration, read once from environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _env_float(name: str, default: float) -> float:
+    return float(os.getenv(name, default))
+
+
+def _env_int(name: str, default: int) -> int:
+    return int(os.getenv(name, default))
+
+
+def _env_opt_float(name: str) -> float | None:
+    raw = os.getenv(name)
+    return float(raw) if raw else None
+
+
+def _env_set(name: str, default: str = "") -> frozenset[str]:
+    raw = os.getenv(name, default)
+    return frozenset(x.strip() for x in raw.split(",") if x.strip())
+
+
+@dataclass(frozen=True)
+class Settings:
+    redis_url: str = field(default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    postgres_dsn: str | None = field(default_factory=lambda: os.getenv("POSTGRES_DSN") or None)
+    model_path: Path = field(default_factory=lambda: Path(os.getenv("MODEL_PATH", ROOT / "models" / "fraud_lgbm.onnx")))
+
+    # Latency budgets (milliseconds). The whole decision must fit inside total_budget_ms.
+    feature_budget_ms: float = field(default_factory=lambda: _env_float("FEATURE_BUDGET_MS", 4.0))
+    model_budget_ms: float = field(default_factory=lambda: _env_float("MODEL_BUDGET_MS", 3.0))
+
+    # Decision thresholds on the fraud probability. When unset, the thresholds chosen
+    # at training time (stored next to the model) are used.
+    decline_threshold: float | None = field(default_factory=lambda: _env_opt_float("DECLINE_THRESHOLD"))
+    review_threshold: float | None = field(default_factory=lambda: _env_opt_float("REVIEW_THRESHOLD"))
+
+    # Deterministic hard limits. These never depend on the model.
+    hard_amount_limit: float = field(default_factory=lambda: _env_float("HARD_AMOUNT_LIMIT", 10_000.0))
+    hard_velocity_1m: int = field(default_factory=lambda: _env_int("HARD_VELOCITY_1M", 10))
+    sanctioned_countries: frozenset[str] = field(
+        default_factory=lambda: _env_set("SANCTIONED_COUNTRIES", "KP,IR,SY,CU")
+    )
+    blocked_cards: frozenset[str] = field(default_factory=lambda: _env_set("BLOCKED_CARDS"))
+    blocked_merchants: frozenset[str] = field(default_factory=lambda: _env_set("BLOCKED_MERCHANTS"))
+
+    # Circuit breakers for the model and the feature store (failure-rate based).
+    breaker_failure_rate: float = field(default_factory=lambda: _env_float("BREAKER_FAILURE_RATE", 0.5))
+    breaker_min_calls: int = field(default_factory=lambda: _env_int("BREAKER_MIN_CALLS", 50))
+    breaker_window_s: int = field(default_factory=lambda: _env_int("BREAKER_WINDOW_S", 10))
+    breaker_cooldown_s: float = field(default_factory=lambda: _env_float("BREAKER_COOLDOWN_S", 2.0))
+
+    # "inline": run ONNX on the event loop (inference is ~10 us, cheaper than any thread hop);
+    #           a call over budget still counts as a breaker failure, so a slow model is cut off.
+    # "thread": run on a thread pool with a hard timeout; use for heavier models.
+    model_execution: str = field(default_factory=lambda: os.getenv("MODEL_EXECUTION", "inline"))
+    model_threads: int = field(default_factory=lambda: _env_int("MODEL_THREADS", 4))
+    idempotency_ttl_s: int = field(default_factory=lambda: _env_int("IDEMPOTENCY_TTL_S", 86_400))
+    # Fault injection at startup (applies to every worker; /admin/chaos only reaches one).
+    chaos_delay_ms: float = field(default_factory=lambda: _env_float("CHAOS_DELAY_MS", 0.0))
+    chaos_probability: float = field(default_factory=lambda: _env_float("CHAOS_PROBABILITY", 0.0))
+    admin_token: str | None = field(default_factory=lambda: os.getenv("ADMIN_TOKEN") or None)
+
+
+def load_settings() -> Settings:
+    return Settings()

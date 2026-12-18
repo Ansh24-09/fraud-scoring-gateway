@@ -1,0 +1,13 @@
+-r requirements.txt
+# Training
+lightgbm==4.7.0
+onnx==1.24.0
+onnxmltools==1.17.0
+scikit-learn==1.10.0
+pandas==3.0.5
+matplotlib==3.11.2
+# Tests, benchmarks, lint
+pytest==9.1.1
+httpx==0.29.0
+aiohttp==3.14.5
+ruff==0.17.8

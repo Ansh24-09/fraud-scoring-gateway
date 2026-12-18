@@ -1,0 +1,21 @@
+"""Prometheus metrics.
+
+With several uvicorn workers, set PROMETHEUS_MULTIPROC_DIR to an empty directory so
+/metrics aggregates every worker instead of reporting whichever one answered.
+"""
+
+from prometheus_client import Counter, Gauge, Histogram
+
+# Fine-grained buckets: the interesting range for this service is 0.5 to 20 ms.
+LAT_BUCKETS = (0.0005, 0.001, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.05, 0.1, 0.5)
+
+DECISION_LATENCY = Histogram(
+    "fraud_decision_seconds", "End-to-end decision latency inside the service", buckets=LAT_BUCKETS
+)
+STAGE_LATENCY = Histogram("fraud_stage_seconds", "Latency of one pipeline stage", ["stage"], buckets=LAT_BUCKETS)
+DECISIONS = Counter("fraud_decisions_total", "Decisions by outcome and path", ["decision", "path"])
+FALLBACKS = Counter("fraud_fallbacks_total", "Times the model was bypassed", ["reason"])
+BREAKER_STATE = Gauge("fraud_breaker_state", "0 closed, 1 half-open, 2 open", ["breaker"], multiprocess_mode="livemax")
+IDEMPOTENT_REPLAYS = Counter("fraud_idempotent_replays_total", "Retries answered from the idempotency store")
+LEDGER_WRITTEN = Counter("fraud_ledger_rows_total", "Rows written to the audit ledger")
+LEDGER_SPILLED = Counter("fraud_ledger_spilled_total", "Rows spilled to disk instead of Postgres")

@@ -1,0 +1,178 @@
+# Adaptive fraud-scoring gateway
+
+A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a few milliseconds. A LightGBM model, exported to ONNX and run in-process, scores each transaction. Deterministic code owns everything a model must never own: blocklists, sanctions, hard limits, idempotency and the audit trail. When the model is slow or broken, a latency budget and a circuit breaker switch to a rules scorer, so the gateway keeps answering.
+
+**Headline numbers** (synthetic PaySim-style data, one 4-vCPU box that also runs the load generator):
+
+| | |
+|---|---|
+| Throughput, healthy | **1,500 TPS**, 0 errors, 90,000 requests |
+| End-to-end latency | **p50 2.1 ms · p99 5.9 ms** · p99.9 14.5 ms (open-loop, coordinated-omission safe) |
+| In-service latency | p99 **1.7 ms** |
+| Model fallback rate | **0.04%** when healthy |
+| Fraud model vs rules | **PR-AUC 0.900 vs 0.380**. At the same false-positive rate (0.44%), it catches **86.7% of fraud vs 38.9%**. |
+| ONNX inference | 11 µs p50, 29 µs p99 per transaction, max diff vs LightGBM 2e-7 |
+
+![Precision-recall, model vs rules](reports/pr_curve.png)
+
+---
+
+## Architecture
+
+```
+                        POST /v1/authorize
+                                │
+                ┌───────────────▼────────────────┐
+                │ idempotency key (Redis SET NX) │──replay──▶ stored decision
+                └───────────────┬────────────────┘
+                                │
+                ┌───────────────▼────────────────┐
+                │ hard checks: blocklists,       │──hit──▶ DECLINE (hard_rule)
+                │ sanctions, amount cap          │
+                └───────────────┬────────────────┘
+                                │  budget 4 ms, breaker
+                ┌───────────────▼────────────────┐
+                │ velocity features: 1 Lua call  │──down──▶ request-only rules (degraded)
+                │ sliding windows in Redis       │
+                └───────────────┬────────────────┘
+                                │
+                ┌───────────────▼────────────────┐
+                │ hard velocity cap              │──hit──▶ DECLINE (hard_rule)
+                └───────────────┬────────────────┘
+                                │  budget 3 ms, breaker
+                ┌───────────────▼────────────────┐
+                │ LightGBM → ONNX, in-process    │──slow/open──▶ rules score (rules_fallback)
+                └───────────────┬────────────────┘
+                                │
+                     thresholds → APPROVE / REVIEW / DECLINE
+                                │
+                ┌───────────────▼────────────────┐
+                │ audit ledger: async batches to │  never on the hot path
+                │ Postgres, spill to disk        │
+                └────────────────────────────────┘
+```
+
+| Piece | File | What it does |
+|---|---|---|
+| API | `gateway/app.py` | FastAPI app, idempotency, `/healthz`, `/metrics`, `/admin/chaos` |
+| Pipeline | `gateway/pipeline.py` | Runs the stages above, with budgets and fallbacks |
+| Features | `gateway/features.py` | 16 features. An online Redis Lua version and an offline Python version share one definition. |
+| Rules | `gateway/rules.py` | Hard policy checks, plus the fallback and baseline scorer |
+| Model | `gateway/scorer.py` | ONNX Runtime, in two modes: inline or a thread pool with a hard timeout |
+| Breaker | `gateway/breaker.py` | Failure-rate circuit breaker (closed / open / half-open) |
+| Idempotency | `gateway/idempotency.py` | Redis-backed keys with a body fingerprint |
+| Ledger | `gateway/ledger.py` | Batched, append-only Postgres audit log |
+| Training | `training/` | Data simulator, feature replay, LightGBM, ONNX export, report |
+| Benchmarks | `bench/` | Open-loop multi-process load generator, chart |
+
+## Design decisions
+
+**What the model owns and what code owns.** The model scores patterns that rules express badly, such as many weak signals together (a new merchant, plus a high-risk category, plus an amount spike, plus a burst at that merchant). Code owns anything with a correctness or legal guarantee. Blocklists, sanctioned countries, the absolute amount cap and an extreme velocity cap decline *before* the model runs, and the model cannot override them. Idempotency and the ledger never depend on the model.
+
+**One round trip for features.** All velocity features come from one Lua script: it trims the windows, computes counts and sums over 1 minute, 1 hour and 24 hours, counts distinct merchants and checks whether the merchant is new, then appends the event. The script is atomic, so concurrent requests on the same card can't race. The card's window member includes `txn_id`, so a network retry re-adds the same member instead of counting the transaction twice.
+
+**No training/serving skew.** Training builds features by replaying transactions through `ReferenceFeatureState`, a plain Python version of the exact window rules. `tests/test_features_parity.py` replays the same events through Redis and asserts both versions agree on every feature.
+
+**Latency budgets and a rate-based breaker.** Each stage has its own budget. A slow call falls back on its own, and a dependency that is truly sick trips the breaker, after which it costs nothing on the hot path. The first breaker counted failures ("20 in 5 s"). At 1,500 TPS, a harmless 0.5% timeout rate kept it flapping and sent **95%** of traffic to the fallback. It now trips on failure *rate* (50% over at least 50 calls in a rolling 10 s), and the healthy fallback rate is 0.04%.
+
+**Inline inference vs. a thread pool.** Running ONNX on a thread pool gives a hard timeout, but at 1,500 TPS the thread hop and event-loop wake-up cost far more than the 11 µs inference. Under load that produced 59% timeouts. The default is now `MODEL_EXECUTION=inline`: inference runs on the event loop, and a call over budget still counts toward the breaker. The cost is that a model that suddenly turns slow blocks the loop until the breaker opens. The chaos run below shows this: p99 jumps to 78 ms for that window. `MODEL_EXECUTION=thread` bounds every call instead, for heavier models.
+
+**Thresholds come from validation, not guesses.** REVIEW (step-up authentication such as 3-D Secure) is set at a 1% false-positive rate and DECLINE at 0.1%, both on a validation window. They are stored in `models/fraud_lgbm.json` next to the model. The gateway refuses to load a model whose feature list differs from the code's.
+
+**The ledger is off the hot path.** Decisions are queued in memory and written to Postgres in batches with `ON CONFLICT DO NOTHING`. If the queue fills or Postgres fails, rows spill to a JSONL file instead of being lost. In production this would be an outbox table or a Kafka topic.
+
+## Model results
+
+Time-based split on 402k transactions (1.2% fraud): train on days 2–19, validate on days 20–22, test on the last 8 days (107k transactions). A random split would leak each card's future velocity into training.
+
+| Held-out test | LightGBM | Rules baseline |
+|---|---|---|
+| PR-AUC | **0.900** | 0.380 |
+| ROC-AUC | 0.994 | 0.902 |
+| Recall at the same FPR (0.44%) | **86.7%** (precision 70.8%) | 38.9% (precision 52.1%) |
+| DECLINE operating point | recall 80.9%, precision 89.4%, FPR 0.12% | recall 12.4%, precision 77.0% |
+
+Recall by fraud pattern at the REVIEW threshold:
+
+| Scenario | Model | Rules | n |
+|---|---|---|---|
+| Card testing (tiny charges, then a cash-out) | 96.4% | 49.0% | 606 |
+| Account takeover (large, new, high-risk, often abroad) | 89.7% | 27.7% | 242 |
+| Merchant breach (many cards, one merchant, one hour) | 83.9% | 33.4% | 422 |
+| Stealth (one mildly unusual charge) | 51.9% | 0.0% | 27 |
+
+The most important features by gain are `merch_cnt_1h`, `card_distinct_merch_1h`, `is_new_merchant`, `is_foreign`, `card_cnt_1m` and `secs_since_last`. All are velocity features, which is why the online feature store matters. Full output is in `reports/training_metrics.json`.
+
+## Load test results
+
+`bench/loadtest.py` is an **open-loop** generator. It sends at a fixed rate whether or not the server keeps up, and it measures latency from each request's *scheduled* time, so server stalls show up in the percentiles instead of being hidden (coordinated omission). It replays the dataset in event-time order and shards by card, so velocity windows fill the way they would in production.
+
+Setup: 2 uvicorn workers, Redis, Postgres ledger and the load generator, all on one 4-vCPU container.
+
+![Latency by scenario](reports/latency.png)
+
+| Scenario | Requests | Errors | p50 | p99 | p99.9 | In-service p99 | Fallback rate |
+|---|---|---|---|---|---|---|---|
+| 1,500 TPS healthy | 90,000 | 0 | 2.1 ms | 5.9 ms | 14.5 ms | 1.7 ms | 0.04% |
+| 1,000 TPS, 3% of model calls +50 ms (thread mode) | 30,000 | 0 | 2.7 ms | 8.2 ms | 17.6 ms | 4.5 ms | 17.6% |
+| 1,000 TPS, model always +5 ms (inline mode) | 30,000 | 0 | 1.7 ms | 78.3 ms | 302.2 ms | 2.6 ms | 99.6% |
+| 2,500 TPS overload | 75,000 | 872 | 7.4 ms | 1,054 ms | 1,993 ms | 36.3 ms | 63.3% |
+
+What these show:
+
+* **Healthy:** the p99 stays inside a 10 ms budget at 1,500 TPS. The p99.9 (14.5 ms) does not, and on this shared box most of the gap is the client and the server competing for CPU. In-service p99.9 is 3.3 ms.
+* **Spiky model (thread mode):** 50 ms spikes never reach the client, because the 3 ms budget cuts them off. The 17.6% fallback rate is higher than the 3% of injected spikes, because under load some healthy calls also miss the 3 ms budget on the thread hop. That cost is why inline is the default.
+* **Model always slow (inline mode):** the breaker opens after about 50 calls and the rules take over (99.6%). The p99 of 78 ms comes from the calls that blocked the loop before the breaker opened, and from half-open probes. This is the trade-off for inline mode.
+* **Overload:** past about 2,000 TPS this box saturates. Redis calls blow their budget, the feature breaker opens and requests are served by request-only rules (`degraded`) rather than failing outright. 872 requests (1.2%) still failed. The next steps would be admission control (shedding load early with a 429) and more workers on separate cores.
+
+## Run it
+
+```bash
+pip install -r requirements-dev.txt
+
+# 1. Data and model
+python -m training.simulate            # writes data/transactions.csv (402k rows)
+python -m training.train               # writes models/fraud_lgbm.onnx, reports/
+
+# 2. Full stack: gateway, Redis, Postgres, Prometheus, Grafana
+docker compose up --build
+# Grafana: http://localhost:3000 (dashboard "Fraud-scoring gateway")
+
+curl -s localhost:8000/v1/authorize -H 'content-type: application/json' -d '{
+  "txn_id":"demo-1","card_id":"c000042","merchant_id":"m00007","amount":42.5,
+  "mcc":1,"country":"IN","card_country":"IN","channel":"pos","ts":1767300000}'
+
+# 3. Load test against a running gateway
+python -m bench.loadtest --rps 1500 --seconds 60 --procs 2 --label my_run
+
+# Inject model latency (demonstrates the budget and the breaker)
+curl -X POST localhost:8000/admin/chaos -H 'x-admin-token: change-me' \
+     -H 'content-type: application/json' -d '{"delay_ms": 20, "probability": 0.1}'
+```
+
+Without Docker, start `redis-server` and run `bench/serve.sh`. If `POSTGRES_DSN` is unset, the ledger stays in memory.
+
+**Tests:** `pytest -q` needs Redis on localhost:6379 (it uses DB 15). Set `TEST_POSTGRES_DSN` to include the Postgres ledger test. CI runs both on every push.
+
+## Configuration
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `REDIS_URL` | `redis://localhost:6379/0` | Feature store and idempotency keys |
+| `POSTGRES_DSN` | unset (in-memory ledger) | Audit ledger |
+| `FEATURE_BUDGET_MS` / `MODEL_BUDGET_MS` | 4 / 3 | Per-stage latency budgets |
+| `MODEL_EXECUTION` | `inline` | `inline` or `thread` (hard timeout) |
+| `DECLINE_THRESHOLD` / `REVIEW_THRESHOLD` | from model metadata | Override the trained operating points |
+| `HARD_AMOUNT_LIMIT`, `HARD_VELOCITY_1M` | 10000, 10 | Deterministic caps |
+| `SANCTIONED_COUNTRIES`, `BLOCKED_CARDS`, `BLOCKED_MERCHANTS` | `KP,IR,SY,CU`, empty, empty | Comma-separated lists |
+| `BREAKER_FAILURE_RATE`, `BREAKER_MIN_CALLS`, `BREAKER_WINDOW_S`, `BREAKER_COOLDOWN_S` | 0.5, 50, 10, 2 | Breaker tuning |
+| `CHAOS_DELAY_MS`, `CHAOS_PROBABILITY` | 0, 0 | Inject model latency in every worker at startup |
+| `ADMIN_TOKEN` | unset (admin endpoint disabled) | Guards `/admin/chaos` |
+
+## Limitations and next steps
+
+* **The data is synthetic.** The simulator (`training/simulate.py`) models four fraud patterns plus legitimate travel and occasional big purchases. Real data is messier, so treat the model metrics as proof the pipeline works, not as production accuracy. `train.py --data` takes a real CSV with the same columns, for example PaySim or IEEE-CIS mapped to this schema.
+* **One machine.** The load generator shares the CPU with the server. Separate machines would give cleaner tail numbers.
+* **Redis Cluster.** Card keys use hash tags, but the merchant window sits in a separate key. On a cluster it would need its own call or a co-located merchant shard.
+* **Explanations.** The reason codes are rule hits. Per-decision SHAP values (TreeSHAP is cheap for this model size) would give better reason codes for disputes.
+* **Model rollout.** Next steps would be shadow scoring of a candidate model against the live one, then a canary by card hash, plus drift monitoring on feature distributions.

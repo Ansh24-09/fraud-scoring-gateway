@@ -1,0 +1,183 @@
+"""The decision pipeline, independent of the web framework.
+
+request
+  -> hard checks on the request (blocklists, sanctions, amount cap)   deterministic
+  -> velocity features from Redis           budget: FEATURE_BUDGET_MS, breaker
+  -> hard velocity cap                                                deterministic
+  -> ONNX model                             budget: MODEL_BUDGET_MS,   breaker
+       \\-> on timeout / error / open breaker: rules score
+  -> thresholds -> APPROVE / REVIEW / DECLINE
+  -> audit ledger (async, off the hot path)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+import numpy as np
+from redis.exceptions import RedisError
+
+from . import metrics
+from .breaker import CircuitBreaker, State
+from .config import Settings
+from .features import FEATURE_NAMES, Event, RedisFeatureStore, request_only_row
+from .ledger import Ledger
+from .rules import hard_checks, rule_score
+from .schemas import AuthRequest, Decision, DecisionPath
+from .scorer import ModelOverBudget, ModelTimeout, OnnxScorer
+
+log = logging.getLogger("pipeline")
+
+# Operating points for the rules-only scorer (logistic of rule points: 6 pts ~ 0.88, 4 pts = 0.5).
+RULE_DECLINE = 0.88
+RULE_REVIEW = 0.50
+
+
+def _breaker_gauge(name: str, st: State) -> None:
+    metrics.BREAKER_STATE.labels(name).set(int(st))
+    log.warning("breaker %s -> %s", name, st.name)
+
+
+class Pipeline:
+    def __init__(self, settings: Settings, store: RedisFeatureStore, scorer: OnnxScorer | None, ledger: Ledger):
+        self.s = settings
+        self.store = store
+        self.scorer = scorer
+        self.ledger = ledger
+        kw = dict(
+            failure_rate=settings.breaker_failure_rate,
+            min_calls=settings.breaker_min_calls,
+            window_s=settings.breaker_window_s,
+            cooldown_s=settings.breaker_cooldown_s,
+            on_change=_breaker_gauge,
+        )
+        self.model_breaker = CircuitBreaker("model", **kw)
+        self.feature_breaker = CircuitBreaker("features", **kw)
+        for b in (self.model_breaker, self.feature_breaker):
+            metrics.BREAKER_STATE.labels(b.name).set(0)
+
+        th = (scorer.meta.get("thresholds", {}) if scorer else {}) or {}
+        self.decline_threshold = settings.decline_threshold or th.get("decline", 0.80)
+        self.review_threshold = settings.review_threshold or th.get("review", 0.35)
+
+    async def _features(self, ev: Event) -> tuple[np.ndarray, bool]:
+        """Returns (row, ok). ok=False means velocity features are missing."""
+        if not self.feature_breaker.allow():
+            metrics.FALLBACKS.labels("feature_breaker_open").inc()
+            return request_only_row(ev), False
+        t = time.perf_counter()
+        try:
+            row = await asyncio.wait_for(self.store.row(ev), timeout=self.s.feature_budget_ms / 1000.0)
+        except (TimeoutError, RedisError, OSError) as e:
+            self.feature_breaker.record_failure()
+            metrics.FALLBACKS.labels("feature_timeout" if isinstance(e, TimeoutError) else "feature_error").inc()
+            return request_only_row(ev), False
+        self.feature_breaker.record_success()
+        metrics.STAGE_LATENCY.labels("features").observe(time.perf_counter() - t)
+        return row, True
+
+    async def _model(self, row: np.ndarray) -> float | None:
+        if self.scorer is None:
+            metrics.FALLBACKS.labels("no_model").inc()
+            return None
+        if not self.model_breaker.allow():
+            metrics.FALLBACKS.labels("model_breaker_open").inc()
+            return None
+        t = time.perf_counter()
+        try:
+            if self.s.model_execution == "thread":
+                p = await self.scorer.score(row, self.s.model_budget_ms)
+            else:
+                p = self.scorer.score_inline(row, self.s.model_budget_ms)
+        except ModelOverBudget as e:
+            # The answer exists, so use it, but count the overrun: if the model keeps
+            # running slow the breaker opens and later requests skip it entirely.
+            self.model_breaker.record_failure()
+            metrics.FALLBACKS.labels("model_over_budget").inc()
+            metrics.STAGE_LATENCY.labels("model").observe(time.perf_counter() - t)
+            return e.score
+        except ModelTimeout:
+            self.model_breaker.record_failure()
+            metrics.FALLBACKS.labels("model_timeout").inc()
+            return None
+        except Exception:
+            log.exception("model error")
+            self.model_breaker.record_failure()
+            metrics.FALLBACKS.labels("model_error").inc()
+            return None
+        self.model_breaker.record_success()
+        metrics.STAGE_LATENCY.labels("model").observe(time.perf_counter() - t)
+        return p
+
+    async def decide(self, req: AuthRequest) -> dict:
+        t0 = time.perf_counter()
+        ev = Event(
+            txn_id=req.txn_id,
+            card_id=req.card_id,
+            merchant_id=req.merchant_id,
+            amount=req.amount,
+            mcc=req.mcc,
+            country=req.country.upper(),
+            card_country=req.card_country.upper(),
+            channel=req.channel.value,
+            ts=req.ts,
+        )
+        score: float | None = None
+        row: np.ndarray | None = None
+
+        hard = hard_checks(ev, None, self.s)
+        if hard:
+            decision, path, reasons = Decision.decline, DecisionPath.hard_rule, hard
+        else:
+            row, features_ok = await self._features(ev)
+            hard = hard_checks(ev, row, self.s)
+            if hard:
+                decision, path, reasons = Decision.decline, DecisionPath.hard_rule, hard
+            else:
+                p = await self._model(row) if features_ok else None
+                rs, hits = rule_score(row)
+                if p is not None:
+                    score, path = p, DecisionPath.model
+                    decline_t, review_t = self.decline_threshold, self.review_threshold
+                else:
+                    score = rs
+                    path = DecisionPath.rules_fallback if features_ok else DecisionPath.degraded
+                    decline_t, review_t = RULE_DECLINE, RULE_REVIEW
+                if score >= decline_t:
+                    decision = Decision.decline
+                elif score >= review_t:
+                    decision = Decision.review
+                else:
+                    decision = Decision.approve
+                reasons = hits  # rule hits double as human-readable reason codes
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        metrics.DECISION_LATENCY.observe(latency_ms / 1000.0)
+        metrics.DECISIONS.labels(decision.value, path.value).inc()
+
+        model_version = self.scorer.version if (self.scorer and path == DecisionPath.model) else None
+        resp = {
+            "txn_id": req.txn_id,
+            "decision": decision.value,
+            "score": None if score is None else round(float(score), 6),
+            "path": path.value,
+            "reasons": reasons,
+            "model_version": model_version,
+            "latency_ms": round(latency_ms, 3),
+            "replayed": False,
+        }
+        self.ledger.record(
+            {
+                **resp,
+                "card_id": ev.card_id,
+                "merchant_id": ev.merchant_id,
+                "amount": ev.amount,
+                "ts": ev.ts,
+                "features": None
+                if row is None
+                else {n: (None if np.isnan(v) else float(v)) for n, v in zip(FEATURE_NAMES, row, strict=False)},
+            }
+        )
+        return resp

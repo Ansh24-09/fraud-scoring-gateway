@@ -1,0 +1,16 @@
+[project]
+name = "fraud-scoring-gateway"
+version = "1.0.0"
+description = "Low-latency payment authorization gateway: ONNX fraud model with deterministic guardrails and a rules fallback"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]

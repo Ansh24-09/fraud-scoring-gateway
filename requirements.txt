@@ -1,0 +1,11 @@
+# Serving
+fastapi==0.168.3
+uvicorn==0.54.0
+uvloop==0.24.0
+httptools==0.9.0
+pydantic==2.13.5
+redis==8.2.1
+asyncpg==0.32.0
+onnxruntime==1.29.0
+numpy==2.5.3
+prometheus_client==0.27.0

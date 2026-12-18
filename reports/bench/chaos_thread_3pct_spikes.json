@@ -1,0 +1,32 @@
+{
+  "label": "chaos_thread_3pct_spikes",
+  "target_rps": 1000.0,
+  "seconds": 30.0,
+  "requests": 30000,
+  "ok": 30000,
+  "errors": 0,
+  "client_ms": {
+    "p50": 2.722,
+    "p95": 6.015,
+    "p99": 8.214,
+    "p999": 17.563,
+    "max": 38.003
+  },
+  "server_ms": {
+    "p50": 1.033,
+    "p95": 3.775,
+    "p99": 4.524,
+    "p999": 7.223
+  },
+  "paths": {
+    "model": 24714,
+    "rules_fallback": 5276,
+    "degraded": 10
+  },
+  "fallback_rate": 0.1762,
+  "decisions": {
+    "APPROVE": 29272,
+    "REVIEW": 561,
+    "DECLINE": 167
+  }
+}

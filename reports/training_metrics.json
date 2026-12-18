@@ -1,0 +1,96 @@
+{
+  "rows": {
+    "train": 241379,
+    "val": 40385,
+    "test": 107049
+  },
+  "fraud_rate_test": 0.012115946902820203,
+  "pr_auc": {
+    "model": 0.9000783465785666,
+    "rules": 0.37983798637016947
+  },
+  "roc_auc": {
+    "model": 0.9944534697288306,
+    "rules": 0.9015906448878548
+  },
+  "rules_operating_point": {
+    "threshold": 0.5,
+    "recall": 0.38936006168080184,
+    "precision": 0.5211558307533539,
+    "fpr": 0.004387623874725774,
+    "flagged": 969
+  },
+  "model_at_same_fpr_as_rules": {
+    "threshold": 0.086506,
+    "recall": 0.8673862760215882,
+    "precision": 0.7079924480805538,
+    "fpr": 0.004387623874725774,
+    "flagged": 1589
+  },
+  "rules_decline_point": {
+    "threshold": 0.88,
+    "recall": 0.12413261372397841,
+    "precision": 0.7703349282296651,
+    "fpr": 0.00045389212497163174,
+    "flagged": 209
+  },
+  "model_review_point": {
+    "threshold": 0.037272,
+    "recall": 0.9013107170393215,
+    "precision": 0.5540284360189573,
+    "fpr": 0.008898176866631365,
+    "flagged": 2110
+  },
+  "model_decline_point": {
+    "threshold": 0.257427,
+    "recall": 0.8087895142636854,
+    "precision": 0.8942881500426257,
+    "fpr": 0.0011725546561767153,
+    "flagged": 1173
+  },
+  "recall_by_scenario_at_review": {
+    "account_takeover": {
+      "model": 0.8966942148760331,
+      "rules": 0.2768595041322314,
+      "n": 242
+    },
+    "card_testing": {
+      "model": 0.9636963696369637,
+      "rules": 0.4900990099009901,
+      "n": 606
+    },
+    "merchant_breach": {
+      "model": 0.8388625592417062,
+      "rules": 0.3341232227488152,
+      "n": 422
+    },
+    "stealth": {
+      "model": 0.5185185185185185,
+      "rules": 0.0,
+      "n": 27
+    }
+  },
+  "onnx_max_abs_diff_vs_lightgbm": 2.2007772085275157e-07,
+  "onnx_single_row_us": {
+    "p50": 10.8965,
+    "p99": 29.136280000000006
+  },
+  "feature_importance_gain": {
+    "merch_cnt_1h": 55849.588889837265,
+    "card_distinct_merch_1h": 41492.06336712837,
+    "is_new_merchant": 24097.61132645607,
+    "is_foreign": 15346.711543440819,
+    "card_cnt_1m": 15316.345874905586,
+    "secs_since_last": 11886.790994524956,
+    "log_amount": 11857.629989147186,
+    "hour_utc": 11514.581484436989,
+    "mcc": 11403.152020931244,
+    "amount": 10753.354947328568,
+    "is_online": 7337.545244693756,
+    "amount_to_avg_24h": 5148.127642154694,
+    "card_sum_1h": 3008.8673701286316,
+    "card_cnt_1h": 2856.90766787529,
+    "card_sum_24h": 2737.524114370346,
+    "card_cnt_24h": 1010.3849123716354
+  }
+}

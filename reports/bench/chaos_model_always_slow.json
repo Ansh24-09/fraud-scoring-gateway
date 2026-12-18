@@ -1,0 +1,32 @@
+{
+  "label": "chaos_model_always_slow",
+  "target_rps": 1000.0,
+  "seconds": 30.0,
+  "requests": 30000,
+  "ok": 30000,
+  "errors": 0,
+  "client_ms": {
+    "p50": 1.709,
+    "p95": 3.173,
+    "p99": 78.253,
+    "p999": 302.191,
+    "max": 355.553
+  },
+  "server_ms": {
+    "p50": 0.317,
+    "p95": 0.736,
+    "p99": 2.583,
+    "p999": 23.901
+  },
+  "paths": {
+    "model": 128,
+    "degraded": 85,
+    "rules_fallback": 29787
+  },
+  "fallback_rate": 0.99573,
+  "decisions": {
+    "APPROVE": 29558,
+    "REVIEW": 385,
+    "DECLINE": 57
+  }
+}
