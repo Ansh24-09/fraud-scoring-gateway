@@ -169,3 +169,25 @@ def test_postgres_ledger(redis_url):
         return n
 
     assert asyncio.run(count()) == 1
+
+
+@pytest.mark.skipif(not os.getenv("TEST_POSTGRES_DSN"), reason="TEST_POSTGRES_DSN not set")
+def test_concurrent_workers_create_schema_safely():
+    """Several workers starting on a fresh database must not crash on CREATE TABLE."""
+    import asyncio
+
+    import asyncpg
+
+    from gateway.ledger import PostgresLedger
+
+    dsn = os.environ["TEST_POSTGRES_DSN"]
+
+    async def run():
+        con = await asyncpg.connect(dsn)
+        await con.execute("DROP TABLE IF EXISTS auth_ledger")
+        await con.close()
+        ledgers = [PostgresLedger(dsn) for _ in range(6)]
+        await asyncio.gather(*(lg.start() for lg in ledgers))
+        await asyncio.gather(*(lg.close() for lg in ledgers))
+
+    asyncio.run(run())

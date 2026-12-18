@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS auth_ledger (
 CREATE UNIQUE INDEX IF NOT EXISTS auth_ledger_txn ON auth_ledger (txn_id);
 """
 
+SCHEMA_LOCK_ID = 0x66726175  # arbitrary constant shared by every worker
+
 INSERT = """
 INSERT INTO auth_ledger (txn_id, card_id, merchant_id, amount, event_ts, decision, path,
                          score, reasons, features, model_version, latency_ms)
@@ -115,7 +117,11 @@ class PostgresLedger(Ledger):
         import asyncpg
 
         self._pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=4)
-        async with self._pool.acquire() as con:
+        async with self._pool.acquire() as con, con.transaction():
+            # Several uvicorn workers start at once. Concurrent CREATE TABLE IF NOT EXISTS
+            # can still collide in Postgres's catalog (duplicate key on pg_type), so
+            # serialize schema creation with a transaction-scoped advisory lock.
+            await con.execute("SELECT pg_advisory_xact_lock($1)", SCHEMA_LOCK_ID)
             await con.execute(SCHEMA)
         await super().start()
 
