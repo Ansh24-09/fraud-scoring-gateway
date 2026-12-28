@@ -2,8 +2,11 @@
 
 Every decision (including the features the model saw and which path decided)
 is queued in memory and flushed to Postgres in batches by a background task, so
-an authorization never waits on a database write. If the queue is full, entries
-spill to a local JSONL file instead of being dropped.
+an authorization never waits on a database write. Rows Postgres can't take go
+to a local JSONL file: when a write fails or times out, when the queue is full,
+and when shutdown runs out of time. A row is only lost, and counted as dropped,
+if that file can't be written either. Nothing re-imports the file automatically;
+a row can be in both places, which ON CONFLICT makes safe to replay.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 
 from . import metrics
@@ -48,52 +52,85 @@ ON CONFLICT (txn_id) DO NOTHING
 
 
 class Ledger:
-    def __init__(self, maxsize: int = 50_000, batch: int = 500, spill: Path = Path("ledger_spill.jsonl")):
+    def __init__(
+        self,
+        maxsize: int = 50_000,
+        batch: int = 500,
+        spill: Path = Path("ledger_spill.jsonl"),
+        write_timeout_s: float = 5.0,
+    ):
         self._q: asyncio.Queue[dict] = asyncio.Queue(maxsize=maxsize)
         self._batch = batch
         self._spill = spill
+        self._write_timeout = write_timeout_s
+        self._inflight: list[dict] = []  # taken off the queue, not yet written or spilled
         self._task: asyncio.Task | None = None
 
     def record(self, entry: dict) -> None:
         try:
             self._q.put_nowait(entry)
         except asyncio.QueueFull:
-            metrics.LEDGER_SPILLED.inc()
-            with self._spill.open("a") as f:
-                f.write(json.dumps(entry) + "\n")
+            # Last resort: this blocks the event loop briefly, but an audit row outranks latency.
+            self._spill_rows([entry])
+
+    def _spill_rows(self, items: list[dict]) -> None:
+        """Append rows to the spill file. Never raises: neither a request nor the writer may die here."""
+        try:
+            data = "".join(json.dumps(e) + "\n" for e in items).encode()
+            # One append per call, so rows from several workers don't interleave.
+            fd = os.open(self._spill, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                while data:
+                    data = data[os.write(fd, data) :]
+            finally:
+                os.close(fd)
+        except Exception:
+            log.exception("cannot write %s: %d audit rows LOST", self._spill, len(items))
+            metrics.LEDGER_DROPPED.inc(len(items))
+        else:
+            metrics.LEDGER_SPILLED.inc(len(items))
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._run())
 
+    def _take_queued(self, limit: int) -> None:
+        while len(self._inflight) < limit and not self._q.empty():
+            self._inflight.append(self._q.get_nowait())
+
     async def _run(self) -> None:
         while True:
-            first = await self._q.get()
-            items = [first]
-            while len(items) < self._batch and not self._q.empty():
-                items.append(self._q.get_nowait())
+            self._inflight = [await self._q.get()]
+            self._take_queued(self._batch)
             try:
-                await self._write(items)
-                metrics.LEDGER_WRITTEN.inc(len(items))
-            except Exception:  # keep serving; never let the ledger take the gateway down
-                log.exception("ledger write failed, spilling %d rows", len(items))
-                metrics.LEDGER_SPILLED.inc(len(items))
-                with self._spill.open("a") as f:
-                    for e in items:
-                        f.write(json.dumps(e) + "\n")
+                async with asyncio.timeout(self._write_timeout):
+                    await self._write(self._inflight)
+                metrics.LEDGER_WRITTEN.inc(len(self._inflight))
+            except Exception as e:  # keep serving; never let the ledger take the gateway down
+                if isinstance(e, TimeoutError):
+                    # Postgres is hanging. Clear the backlog now, or waiting out the timeout
+                    # batch by batch would fill the queue.
+                    self._take_queued(self._q.maxsize)
+                log.exception("ledger write failed, spilling %d rows", len(self._inflight))
+                await asyncio.to_thread(self._spill_rows, self._inflight)
+            done, self._inflight = len(self._inflight), []
+            for _ in range(done):
+                self._q.task_done()
 
-    async def _write(self, items: list[dict]) -> None:
-        raise NotImplementedError
-
-    async def drain(self, timeout: float = 5.0) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while not self._q.empty() and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.05)
-
-    async def close(self) -> None:
-        await self.drain()
-        if self._task:
-            self._task.cancel()
+    async def close(self, timeout: float = 5.0) -> None:
+        """Write what is queued, for at most ``timeout`` seconds, then spill the rest."""
+        if self._task is None:
+            return
+        try:
+            await asyncio.wait_for(self._q.join(), timeout)
+        except TimeoutError:
+            log.warning("ledger still busy at shutdown, spilling the remaining rows")
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+        self._task = None
+        left = self._inflight + [self._q.get_nowait() for _ in range(self._q.qsize())]
+        self._inflight = []
+        if left:
+            self._spill_rows(left)
 
 
 class MemoryLedger(Ledger):
@@ -149,4 +186,7 @@ class PostgresLedger(Ledger):
     async def close(self) -> None:
         await super().close()
         if self._pool:
-            await self._pool.close()
+            try:
+                await asyncio.wait_for(self._pool.close(), 2.0)
+            except TimeoutError:
+                self._pool.terminate()

@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 from pydantic import BaseModel, Field
 
 from . import metrics
+from .breaker import CircuitBreaker
 from .config import Settings, load_settings
 from .features import RedisFeatureStore
-from .idempotency import IdempotencyConflict, IdempotencyStore, InFlight
+from .idempotency import IdempotencyConflict, IdempotencyGate, IdempotencyStore, InFlight
 from .ledger import MemoryLedger, PostgresLedger
-from .pipeline import Pipeline
+from .pipeline import Pipeline, breaker_gauge
 from .schemas import AuthRequest, AuthResponse
 from .scorer import OnnxScorer
 
@@ -35,6 +39,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         r = aioredis.from_url(s.redis_url, decode_responses=True, max_connections=256)
+        idem_r = r
+        if s.idempotency_redis_url:
+            idem_r = aioredis.from_url(s.idempotency_redis_url, decode_responses=True, max_connections=256)
         scorer = None
         if s.model_path.exists():
             scorer = OnnxScorer(s.model_path, threads=s.model_threads)
@@ -43,39 +50,71 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             log.info("loaded model %s", scorer.version)
         else:
             log.warning("no model at %s: every decision will use the rules fallback", s.model_path)
-        ledger = PostgresLedger(s.postgres_dsn) if s.postgres_dsn else MemoryLedger()
+        ledger = (
+            PostgresLedger(s.postgres_dsn, spill=s.ledger_spill_path)
+            if s.postgres_dsn
+            else MemoryLedger(spill=s.ledger_spill_path)
+        )
         await ledger.start()
         app.state.redis = r
-        app.state.idem = IdempotencyStore(r, ttl_s=s.idempotency_ttl_s)
-        app.state.pipeline = Pipeline(s, RedisFeatureStore(r), scorer, ledger)
+        breaker = CircuitBreaker(
+            "idempotency",
+            failure_rate=s.breaker_failure_rate,
+            min_calls=s.breaker_min_calls,
+            window_s=s.breaker_window_s,
+            cooldown_s=s.breaker_cooldown_s,
+            on_change=breaker_gauge,
+        )
+        metrics.BREAKER_STATE.labels(breaker.name).set(0)
+        app.state.idem = IdempotencyGate(
+            IdempotencyStore(idem_r, ttl_s=s.idempotency_ttl_s), breaker, s.idempotency_budget_ms
+        )
+        store = RedisFeatureStore(r, trim_slack_s=s.max_clock_skew_s)
+        app.state.pipeline = Pipeline(s, store, scorer, ledger)
         yield
         await ledger.close()
         if scorer:
             scorer.close()
         await r.aclose()
+        if idem_r is not r:
+            await idem_r.aclose()
 
     app = FastAPI(title="Adaptive fraud-scoring gateway", version="1.0.0", lifespan=lifespan)
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_: Request, exc: RequestValidationError):
+        # The default handler echoes the input, which crashes on NaN and Infinity (not valid JSON).
+        errors = [{"type": e["type"], "loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
+
     @app.post("/v1/authorize", response_model=AuthResponse)
-    async def authorize(req: AuthRequest, request: Request, idempotency_key: str | None = Header(default=None)):
-        key = idempotency_key or req.txn_id
-        idem: IdempotencyStore = request.app.state.idem
-        fp = idem.fingerprint(req.model_dump(mode="json"))
+    async def authorize(
+        req: AuthRequest, request: Request, idempotency_key: str | None = Header(default=None, max_length=255)
+    ):
+        now = time.time()
+        if req.ts > now + s.max_clock_skew_s:
+            raise HTTPException(422, "ts is in the future")
+        if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
+            raise HTTPException(422, "ts is too old")
+        idem: IdempotencyGate = request.app.state.idem
+        fp = IdempotencyStore.fingerprint(req.model_dump(mode="json"))
         try:
-            prior = await idem.claim(key, fp)
+            prior, owned = await idem.claim(req.txn_id, fp, idempotency_key)
         except IdempotencyConflict:
-            raise HTTPException(422, "idempotency key reused with a different request body") from None
+            raise HTTPException(422, "txn_id or idempotency key reused with a different request body") from None
         except InFlight:
-            raise HTTPException(409, "a request with this idempotency key is still in flight") from None
+            raise HTTPException(409, "this transaction is still in flight") from None
         if prior is not None:
             metrics.IDEMPOTENT_REPLAYS.inc()
             return {**prior, "replayed": True}
         try:
             resp = await request.app.state.pipeline.decide(req)
         except BaseException:
-            await idem.release(key)
+            if owned:
+                await idem.release(req.txn_id)
             raise
-        await idem.complete(key, fp, resp)
+        if owned:
+            await idem.complete(req.txn_id, fp, resp)
         return resp
 
     @app.get("/healthz")
@@ -85,6 +124,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             "model": p.scorer.version if p.scorer else None,
             "model_breaker": p.model_breaker.state.name,
             "feature_breaker": p.feature_breaker.state.name,
+            "idempotency_breaker": request.app.state.idem.breaker.state.name,
             "thresholds": {"decline": p.decline_threshold, "review": p.review_threshold},
         }
 

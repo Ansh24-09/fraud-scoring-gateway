@@ -35,7 +35,7 @@ RULE_DECLINE = 0.88
 RULE_REVIEW = 0.50
 
 
-def _breaker_gauge(name: str, st: State) -> None:
+def breaker_gauge(name: str, st: State) -> None:
     metrics.BREAKER_STATE.labels(name).set(int(st))
     log.warning("breaker %s -> %s", name, st.name)
 
@@ -51,7 +51,7 @@ class Pipeline:
             min_calls=settings.breaker_min_calls,
             window_s=settings.breaker_window_s,
             cooldown_s=settings.breaker_cooldown_s,
-            on_change=_breaker_gauge,
+            on_change=breaker_gauge,
         )
         self.model_breaker = CircuitBreaker("model", **kw)
         self.feature_breaker = CircuitBreaker("features", **kw)
@@ -59,8 +59,12 @@ class Pipeline:
             metrics.BREAKER_STATE.labels(b.name).set(0)
 
         th = (scorer.meta.get("thresholds", {}) if scorer else {}) or {}
-        self.decline_threshold = settings.decline_threshold or th.get("decline", 0.80)
-        self.review_threshold = settings.review_threshold or th.get("review", 0.35)
+        self.decline_threshold = (
+            settings.decline_threshold if settings.decline_threshold is not None else th.get("decline", 0.80)
+        )
+        self.review_threshold = (
+            settings.review_threshold if settings.review_threshold is not None else th.get("review", 0.35)
+        )
 
     async def _features(self, ev: Event) -> tuple[np.ndarray, bool]:
         """Returns (row, ok). ok=False means velocity features are missing."""
@@ -74,6 +78,14 @@ class Pipeline:
             self.feature_breaker.record_failure()
             metrics.FALLBACKS.labels("feature_timeout" if isinstance(e, TimeoutError) else "feature_error").inc()
             return request_only_row(ev), False
+        except Exception:
+            log.exception("feature store error")
+            self.feature_breaker.record_failure()
+            metrics.FALLBACKS.labels("feature_error").inc()
+            return request_only_row(ev), False
+        except BaseException:  # cancelled: no verdict on Redis, but give the probe slot back
+            self.feature_breaker.release()
+            raise
         self.feature_breaker.record_success()
         metrics.STAGE_LATENCY.labels("features").observe(time.perf_counter() - t)
         return row, True
@@ -107,6 +119,9 @@ class Pipeline:
             self.model_breaker.record_failure()
             metrics.FALLBACKS.labels("model_error").inc()
             return None
+        except BaseException:
+            self.model_breaker.release()
+            raise
         self.model_breaker.record_success()
         metrics.STAGE_LATENCY.labels("model").observe(time.perf_counter() - t)
         return p

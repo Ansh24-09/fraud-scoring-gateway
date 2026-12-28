@@ -6,6 +6,10 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
+# IDs become Redis keys and '|'-separated window members, so separators, whitespace and
+# control characters are refused (Postgres also rejects NUL in text).
+ID_PATTERN = r"^[A-Za-z0-9._:-]+$"
+
 
 class Channel(StrEnum):
     pos = "pos"
@@ -26,15 +30,17 @@ class DecisionPath(StrEnum):
 
 
 class AuthRequest(BaseModel):
-    txn_id: str = Field(min_length=1, max_length=64)
-    card_id: str = Field(min_length=1, max_length=64)
-    merchant_id: str = Field(min_length=1, max_length=64)
-    amount: float = Field(gt=0, le=1_000_000)
+    txn_id: str = Field(min_length=1, max_length=64, pattern=ID_PATTERN)
+    card_id: str = Field(min_length=1, max_length=64, pattern=ID_PATTERN)
+    merchant_id: str = Field(min_length=1, max_length=64, pattern=ID_PATTERN)
+    amount: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
     mcc: int = Field(ge=0, le=9, description="Merchant category bucket 0-9")
     country: str = Field(min_length=2, max_length=2)
     card_country: str = Field(min_length=2, max_length=2)
     channel: Channel
-    ts: float = Field(description="Event time, unix seconds")
+    # The range (years 2000 to 2100) catches milliseconds sent as seconds. The gateway also
+    # compares ts with its own clock, see Settings.max_clock_skew_s.
+    ts: float = Field(ge=946_684_800, le=4_102_444_800, allow_inf_nan=False, description="Event time, unix seconds")
 
 
 class AuthResponse(BaseModel):
