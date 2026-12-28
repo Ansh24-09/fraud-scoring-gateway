@@ -260,5 +260,8 @@ class RedisFeatureStore:
             is_new_merchant=bool(int(res[8])),
         )
 
+    async def load_script(self) -> None:
+        await self._r.script_load(VELOCITY_LUA)
+
     async def row(self, ev: Event) -> np.ndarray:
         return assemble(ev, await self.observe(ev))

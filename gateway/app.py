@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -13,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 
 from . import metrics
 from .breaker import CircuitBreaker
@@ -26,6 +28,23 @@ from .scorer import OnnxScorer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("gateway")
+
+
+WARM_CONNECTIONS = 4  # per pool and worker
+
+
+async def warm_up(r: aioredis.Redis, idem_r: aioredis.Redis, store: RedisFeatureStore) -> None:
+    """Connect before the first request, because connecting can take longer than the feature budget.
+
+    Redis may be down, so this is best effort and never blocks startup for long.
+    """
+    pools = [r] if idem_r is r else [r, idem_r]
+    try:
+        async with asyncio.timeout(1.0):
+            await asyncio.gather(*(p.ping() for p in pools for _ in range(WARM_CONNECTIONS)))
+            await store.load_script()
+    except (TimeoutError, RedisError, OSError) as e:
+        log.warning("Redis is not ready, starting without it: %r", e)
 
 
 class Chaos(BaseModel):
@@ -71,6 +90,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         )
         store = RedisFeatureStore(r, trim_slack_s=s.max_clock_skew_s)
         app.state.pipeline = Pipeline(s, store, scorer, ledger)
+        await warm_up(r, idem_r, store)
         yield
         await ledger.close()
         if scorer:
