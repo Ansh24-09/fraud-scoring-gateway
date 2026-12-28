@@ -83,7 +83,7 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 
 **Thresholds come from validation, not guesses.** REVIEW (step-up authentication such as 3-D Secure) is set at a 1% false-positive rate and DECLINE at 0.1%, both on a validation window. They are stored in `models/fraud_lgbm.json` next to the model. The gateway refuses to load a model whose feature list differs from the code's.
 
-**The ledger is off the hot path.** Decisions are queued in memory and written to Postgres in batches with `ON CONFLICT DO NOTHING`. If the queue fills, Postgres fails or hangs, or shutdown runs out of time, rows spill to a JSONL file instead of being lost. Nothing re-imports that file yet. If the file can't be written either, `fraud_ledger_dropped_total` counts the lost rows. In production this would be an outbox table or a Kafka topic.
+**The ledger is off the hot path.** Decisions are queued in memory and written to Postgres in batches with `ON CONFLICT DO NOTHING`. If the queue fills, Postgres fails or hangs, or shutdown runs out of time, rows spill to a JSONL file instead of being lost. `python -m gateway.reimport` loads that file back into Postgres (see [Re-importing spilled rows](#re-importing-spilled-rows)); nothing runs it automatically. If the file can't be written either, `fraud_ledger_dropped_total` counts the lost rows. In production this would be an outbox table or a Kafka topic.
 
 ## Model results
 
@@ -156,7 +156,20 @@ curl -X POST localhost:8000/admin/chaos -H 'x-admin-token: change-me' \
 
 Without Docker, start `redis-server` and run `bench/serve.sh`. If `POSTGRES_DSN` is unset, the ledger stays in memory.
 
-**Tests:** `pytest -q` needs Redis on localhost:6379 (it uses DB 15). Set `TEST_POSTGRES_DSN` to include the Postgres ledger test. CI runs both on every push.
+**Tests:** `pytest -q` needs Redis on localhost:6379 (it uses DB 15). Set `TEST_POSTGRES_DSN` to include the Postgres tests. CI runs both on every push.
+
+### Re-importing spilled rows
+
+When Postgres is healthy again, run this with the gateway's `POSTGRES_DSN` and `LEDGER_SPILL_PATH`, on the machine (or in the container) that has the spill file:
+
+```bash
+python -m gateway.reimport
+docker compose exec gateway python -m gateway.reimport   # with Docker
+```
+
+It is safe while the gateway is running, and safe to repeat: rows already in Postgres are counted, not duplicated. It renames the spill file to `<spill>.claimed-<time>` and deletes that only after its rows are committed, so after a crash, run it again and it picks up where the files were left. Rows that are malformed or that Postgres refuses go to `<spill>.rejected-<time>`; to retry them, fix them and append them to the spill file. These files contain card IDs, like the spill file itself.
+
+Exit codes: `0` everything imported or nothing to import, `1` could not finish (run it again), `2` finished with rejected rows.
 
 ## Configuration
 
@@ -165,7 +178,7 @@ Without Docker, start `redis-server` and run `bench/serve.sh`. If `POSTGRES_DSN`
 | `REDIS_URL` | `redis://localhost:6379/0` | Feature store, and idempotency keys unless the next one is set |
 | `IDEMPOTENCY_REDIS_URL` | unset (uses `REDIS_URL`) | Separate Redis for idempotency keys |
 | `POSTGRES_DSN` | unset (in-memory ledger) | Audit ledger |
-| `LEDGER_SPILL_PATH` | `ledger_spill.jsonl` | Where rows go when Postgres can't take them; must be writable |
+| `LEDGER_SPILL_PATH` | `ledger_spill.jsonl` | Where rows go when Postgres can't take them; its directory must be writable |
 | `FEATURE_BUDGET_MS` / `MODEL_BUDGET_MS` | 4 / 3 | Per-stage latency budgets |
 | `IDEMPOTENCY_BUDGET_MS` | 20 | Budget for each idempotency call |
 | `MAX_CLOCK_SKEW_S` | 300 | How far ahead of the server `ts` may be |

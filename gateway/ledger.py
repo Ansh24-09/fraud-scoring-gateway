@@ -5,13 +5,15 @@ is queued in memory and flushed to Postgres in batches by a background task, so
 an authorization never waits on a database write. Rows Postgres can't take go
 to a local JSONL file: when a write fails or times out, when the queue is full,
 and when shutdown runs out of time. A row is only lost, and counted as dropped,
-if that file can't be written either. Nothing re-imports the file automatically;
-a row can be in both places, which ON CONFLICT makes safe to replay.
+if that file can't be written either. ``python -m gateway.reimport`` loads the
+file back into Postgres; nothing runs it automatically. A row can be in both
+places, which ON CONFLICT makes safe to replay.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
@@ -51,6 +53,54 @@ ON CONFLICT (txn_id) DO NOTHING
 """
 
 
+async def ensure_schema(con) -> None:
+    async with con.transaction():
+        # Several uvicorn workers start at once. Concurrent CREATE TABLE IF NOT EXISTS
+        # can still collide in Postgres's catalog (duplicate key on pg_type), so
+        # serialize schema creation with a transaction-scoped advisory lock.
+        await con.execute("SELECT pg_advisory_xact_lock($1)", SCHEMA_LOCK_ID)
+        await con.execute(SCHEMA)
+
+
+def insert_args(e: dict) -> tuple:
+    """The parameters of INSERT for one ledger entry."""
+    return (
+        e["txn_id"],
+        e["card_id"],
+        e["merchant_id"],
+        e["amount"],
+        e["ts"],
+        e["decision"],
+        e["path"],
+        e["score"],
+        json.dumps(e["reasons"]),
+        json.dumps(e.get("features")),
+        e.get("model_version"),
+        e["latency_ms"],
+    )
+
+
+def open_spill(path: Path) -> int:
+    """Open the spill file for appending, under a shared lock that ends when it is closed.
+
+    gateway.reimport renames the file and then takes an exclusive lock for an instant. So a
+    writer either finishes before the import reads the file, or gets its lock afterwards, sees
+    that the path is no longer the file it opened, and opens the new one.
+    """
+    for _ in range(10):  # bounded, because this can run on the event loop
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            if os.path.samestat(os.fstat(fd), os.stat(path)):
+                return fd
+        except FileNotFoundError:
+            pass  # renamed, and nobody has created a new one yet
+        except OSError:
+            return fd  # no lock support here: writing the row matters more
+        os.close(fd)
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+
 class Ledger:
     def __init__(
         self,
@@ -78,7 +128,7 @@ class Ledger:
         try:
             data = "".join(json.dumps(e) + "\n" for e in items).encode()
             # One append per call, so rows from several workers don't interleave.
-            fd = os.open(self._spill, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = open_spill(self._spill)
             try:
                 while data:
                     data = data[os.write(fd, data) :]
@@ -154,34 +204,13 @@ class PostgresLedger(Ledger):
         import asyncpg
 
         self._pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=4)
-        async with self._pool.acquire() as con, con.transaction():
-            # Several uvicorn workers start at once. Concurrent CREATE TABLE IF NOT EXISTS
-            # can still collide in Postgres's catalog (duplicate key on pg_type), so
-            # serialize schema creation with a transaction-scoped advisory lock.
-            await con.execute("SELECT pg_advisory_xact_lock($1)", SCHEMA_LOCK_ID)
-            await con.execute(SCHEMA)
+        async with self._pool.acquire() as con:
+            await ensure_schema(con)
         await super().start()
 
     async def _write(self, items: list[dict]) -> None:
-        rows = [
-            (
-                e["txn_id"],
-                e["card_id"],
-                e["merchant_id"],
-                e["amount"],
-                e["ts"],
-                e["decision"],
-                e["path"],
-                e["score"],
-                json.dumps(e["reasons"]),
-                json.dumps(e.get("features")),
-                e.get("model_version"),
-                e["latency_ms"],
-            )
-            for e in items
-        ]
         async with self._pool.acquire() as con:
-            await con.executemany(INSERT, rows)
+            await con.executemany(INSERT, [insert_args(e) for e in items])
 
     async def close(self) -> None:
         await super().close()

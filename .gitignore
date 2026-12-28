@@ -4,4 +4,4 @@ __pycache__/
 .ruff_cache/
 .venv/
 data/
-ledger_spill.jsonl
+ledger_spill.jsonl*

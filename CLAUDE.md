@@ -15,7 +15,7 @@ bench/serve.sh                           # run locally, needs Redis
 docker compose up --build                # full stack with Postgres, Prometheus, Grafana
 ```
 
-- **Skipped tests are not a pass.** Without Redis most tests skip and pytest still exits 0. The two Postgres tests also need `TEST_POSTGRES_DSN`. `.claude/skills/full-check/scripts/full_check.sh` starts temporary servers, runs lint and every test, and fails on any skip; use it before calling a change done.
+- **Skipped tests are not a pass.** Without Redis most tests skip and pytest still exits 0. The Postgres tests also need `TEST_POSTGRES_DSN`. `.claude/skills/full-check/scripts/full_check.sh` starts temporary servers, runs lint and every test, and fails on any skip; use it before calling a change done.
 - Tests flush Redis DB 15, or whatever `TEST_REDIS_URL` points to. Never point it at a DB with data you need.
 - If `redis-server` or Postgres isn't on PATH, look in `.stack/bin` (local and untracked, so it may not exist).
 
@@ -29,7 +29,7 @@ docker compose up --build                # full stack with Postgres, Prometheus,
 - **Dependencies fail soft.** A slow or broken model falls back to rules (`rules_fallback`); a feature store failure gives `degraded`; an idempotency failure means deciding without duplicate protection. Every allowed breaker call must end in `record_success`, `record_failure` or `release`. New dependency calls in the pipeline need a latency budget, a breaker and a `FALLBACKS` metric label.
 - **Breakers trip on failure rate, not count.** A count-based breaker flapped at 1,500 TPS and sent 95% of traffic to the fallback.
 - **Idempotency is keyed on `txn_id`**, never on the `Idempotency-Key` header alone, or callers could get a transaction rescored.
-- **Ledger rows are written, spilled or counted as dropped**, including at shutdown. `record()` must never raise.
+- **Ledger rows are written, spilled or counted as dropped**, including at shutdown. `record()` must never raise. Open the spill file only through `open_spill()`: its lock is what lets `python -m gateway.reimport` claim the file without losing rows.
 - **Redis runs with `noeviction`.** Evicting velocity keys silently hides fraud.
 - **Ledger schema creation keeps its advisory lock**, because several workers start at once. `CREATE TABLE IF NOT EXISTS` won't alter an existing table, so column changes need a migration.
 - **Split training data by time, never randomly.** A random split leaks future velocity.
