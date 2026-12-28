@@ -219,27 +219,42 @@ def test_import_waits_for_a_writer_already_in_the_old_file(spill):
     assert codes == [0] and txn_ids() == ["t1", "t2"]
 
 
-def spill_many(path, worker, n):
+def spill_until(stop, path, worker, counts):
     lg = Ledger(spill=path)
-    for i in range(n):
-        lg._spill_rows([entry(f"w{worker}-{i:04}")])
+    n = 0
+    while not stop.is_set():
+        lg._spill_rows([entry(f"w{worker}-{n:06}")])
+        n += 1
+        time.sleep(0.0005)  # slower than the import, or the backlog would keep growing
+    counts.put((worker, n))
 
 
 @needs_postgres
 def test_no_row_is_lost_while_workers_keep_spilling(spill):
+    # The writers stop only after several imports have claimed a file from under them, so the
+    # overlap doesn't depend on how fast this machine is.
     ctx = multiprocessing.get_context("spawn")
-    workers = [ctx.Process(target=spill_many, args=(spill, w, 1500)) for w in range(3)]
+    stop, counts = ctx.Event(), ctx.Queue()
+    workers = [ctx.Process(target=spill_until, args=(stop, spill, w, counts), daemon=True) for w in range(3)]
     for p in workers:
         p.start()
-    runs = 0
-    while any(p.is_alive() for p in workers):
-        had_rows = spill.exists()
-        assert reimport.main() == 0
-        runs += had_rows
-    assert reimport.main() == 0
+    try:
+        overlapping = 0
+        deadline = time.monotonic() + 30
+        while overlapping < 5 and time.monotonic() < deadline:
+            if spill.exists():
+                assert reimport.main() == 0
+                overlapping += 1
+            time.sleep(0.02)
+    finally:
+        stop.set()
+    written = dict(counts.get(timeout=10) for _ in workers)
+    for p in workers:
+        p.join(10)
     assert [p.exitcode for p in workers] == [0, 0, 0]
-    assert runs > 1  # otherwise the import never overlapped with the writers
-    assert txn_ids() == sorted(f"w{w}-{i:04}" for w in range(3) for i in range(1500))
+    assert overlapping == 5
+    assert reimport.main() == 0
+    assert txn_ids() == sorted(f"w{w}-{i:06}" for w, n in written.items() for i in range(n))
     assert others(spill) == []
 
 
