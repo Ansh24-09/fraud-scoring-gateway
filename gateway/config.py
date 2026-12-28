@@ -30,12 +30,16 @@ def _env_set(name: str, default: str = "") -> frozenset[str]:
 @dataclass(frozen=True)
 class Settings:
     redis_url: str = field(default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    # Idempotency keys can live on their own Redis, so neither store can fill up the other.
+    idempotency_redis_url: str | None = field(default_factory=lambda: os.getenv("IDEMPOTENCY_REDIS_URL") or None)
     postgres_dsn: str | None = field(default_factory=lambda: os.getenv("POSTGRES_DSN") or None)
     model_path: Path = field(default_factory=lambda: Path(os.getenv("MODEL_PATH", ROOT / "models" / "fraud_lgbm.onnx")))
 
     # Latency budgets (milliseconds). The whole decision must fit inside total_budget_ms.
     feature_budget_ms: float = field(default_factory=lambda: _env_float("FEATURE_BUDGET_MS", 4.0))
     model_budget_ms: float = field(default_factory=lambda: _env_float("MODEL_BUDGET_MS", 3.0))
+    # Looser than the stage budgets: giving up here costs duplicate protection for that request.
+    idempotency_budget_ms: float = field(default_factory=lambda: _env_float("IDEMPOTENCY_BUDGET_MS", 20.0))
 
     # Decision thresholds on the fraud probability. When unset, the thresholds chosen
     # at training time (stored next to the model) are used.
@@ -51,6 +55,12 @@ class Settings:
     blocked_cards: frozenset[str] = field(default_factory=lambda: _env_set("BLOCKED_CARDS"))
     blocked_merchants: frozenset[str] = field(default_factory=lambda: _env_set("BLOCKED_MERCHANTS"))
 
+    # Event time drives the velocity windows, so a wrong clock corrupts them. Events further
+    # ahead of the server than the skew are refused. The age limit is off by default because
+    # the load test replays old data; set it in production, or back-dated events dodge velocity.
+    max_clock_skew_s: float = field(default_factory=lambda: _env_float("MAX_CLOCK_SKEW_S", 300.0))
+    max_event_age_s: float | None = field(default_factory=lambda: _env_opt_float("MAX_EVENT_AGE_S"))
+
     # Circuit breakers for the model and the feature store (failure-rate based).
     breaker_failure_rate: float = field(default_factory=lambda: _env_float("BREAKER_FAILURE_RATE", 0.5))
     breaker_min_calls: int = field(default_factory=lambda: _env_int("BREAKER_MIN_CALLS", 50))
@@ -63,6 +73,10 @@ class Settings:
     model_execution: str = field(default_factory=lambda: os.getenv("MODEL_EXECUTION", "inline"))
     model_threads: int = field(default_factory=lambda: _env_int("MODEL_THREADS", 4))
     idempotency_ttl_s: int = field(default_factory=lambda: _env_int("IDEMPOTENCY_TTL_S", 86_400))
+    # Audit rows go here when Postgres can't take them. The directory must be writable.
+    ledger_spill_path: Path = field(
+        default_factory=lambda: Path(os.getenv("LEDGER_SPILL_PATH") or "ledger_spill.jsonl")
+    )
     # Fault injection at startup (applies to every worker; /admin/chaos only reaches one).
     chaos_delay_ms: float = field(default_factory=lambda: _env_float("CHAOS_DELAY_MS", 0.0))
     chaos_probability: float = field(default_factory=lambda: _env_float("CHAOS_PROBABILITY", 0.0))

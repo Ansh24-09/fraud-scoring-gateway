@@ -17,5 +17,9 @@ DECISIONS = Counter("fraud_decisions_total", "Decisions by outcome and path", ["
 FALLBACKS = Counter("fraud_fallbacks_total", "Times the model was bypassed", ["reason"])
 BREAKER_STATE = Gauge("fraud_breaker_state", "0 closed, 1 half-open, 2 open", ["breaker"], multiprocess_mode="livemax")
 IDEMPOTENT_REPLAYS = Counter("fraud_idempotent_replays_total", "Retries answered from the idempotency store")
+IDEMPOTENCY_SKIPPED = Counter(
+    "fraud_idempotency_skipped_total", "Requests decided without duplicate protection", ["reason"]
+)
 LEDGER_WRITTEN = Counter("fraud_ledger_rows_total", "Rows written to the audit ledger")
 LEDGER_SPILLED = Counter("fraud_ledger_spilled_total", "Rows spilled to disk instead of Postgres")
+LEDGER_DROPPED = Counter("fraud_ledger_dropped_total", "Rows lost because the spill file could not be written")

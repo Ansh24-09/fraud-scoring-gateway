@@ -60,7 +60,7 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 | Rules | `gateway/rules.py` | Hard policy checks, plus the fallback and baseline scorer |
 | Model | `gateway/scorer.py` | ONNX Runtime, in two modes: inline or a thread pool with a hard timeout |
 | Breaker | `gateway/breaker.py` | Failure-rate circuit breaker (closed / open / half-open) |
-| Idempotency | `gateway/idempotency.py` | Redis-backed keys with a body fingerprint |
+| Idempotency | `gateway/idempotency.py` | One decision per `txn_id`, with a body fingerprint, a budget and a breaker |
 | Ledger | `gateway/ledger.py` | Batched, append-only Postgres audit log |
 | Training | `training/` | Data simulator, feature replay, LightGBM, ONNX export, report |
 | Benchmarks | `bench/` | Open-loop multi-process load generator, chart |
@@ -69,7 +69,11 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 
 **What the model owns and what code owns.** The model scores patterns that rules express badly, such as many weak signals together (a new merchant, plus a high-risk category, plus an amount spike, plus a burst at that merchant). Code owns anything with a correctness or legal guarantee. Blocklists, sanctioned countries, the absolute amount cap and an extreme velocity cap decline *before* the model runs, and the model cannot override them. Idempotency and the ledger never depend on the model.
 
-**One round trip for features.** All velocity features come from one Lua script: it trims the windows, computes counts and sums over 1 minute, 1 hour and 24 hours, counts distinct merchants and checks whether the merchant is new, then appends the event. The script is atomic, so concurrent requests on the same card can't race. The card's window member includes `txn_id`, so a network retry re-adds the same member instead of counting the transaction twice.
+**One round trip for features.** All velocity features come from one Lua script: it trims the windows, computes counts and sums over 1 minute, 1 hour and 24 hours, counts distinct merchants and checks whether the merchant is new, then appends the event. The script is atomic, so concurrent requests on the same card can't race. The card's window member includes `txn_id`, so a network retry re-adds the same member instead of counting the transaction twice, and a transaction that is scored again leaves its own entry out.
+
+**One decision per transaction, unless Redis is down.** Idempotency is keyed on `txn_id`. An `Idempotency-Key` header is an extra check and can't be used to get a transaction scored again. If the idempotency store is slow or down, the gateway keeps answering without duplicate protection. During that time a retry may be scored twice, and the ledger keeps only the first decision. `fraud_idempotency_skipped_total` counts these requests.
+
+**Event time is checked.** The velocity windows run on the client's `ts`, so one fast clock could delete history that other cards still need. A `ts` more than 5 minutes ahead of the server is refused, and trimming lags the windows by the same margin. Back-dated events are accepted by default because the load test replays old data; set `MAX_EVENT_AGE_S` in production, or they can dodge the velocity checks.
 
 **No training/serving skew.** Training builds features by replaying transactions through `ReferenceFeatureState`, a plain Python version of the exact window rules. `tests/test_features_parity.py` replays the same events through Redis and asserts both versions agree on every feature.
 
@@ -79,7 +83,7 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 
 **Thresholds come from validation, not guesses.** REVIEW (step-up authentication such as 3-D Secure) is set at a 1% false-positive rate and DECLINE at 0.1%, both on a validation window. They are stored in `models/fraud_lgbm.json` next to the model. The gateway refuses to load a model whose feature list differs from the code's.
 
-**The ledger is off the hot path.** Decisions are queued in memory and written to Postgres in batches with `ON CONFLICT DO NOTHING`. If the queue fills or Postgres fails, rows spill to a JSONL file instead of being lost. In production this would be an outbox table or a Kafka topic.
+**The ledger is off the hot path.** Decisions are queued in memory and written to Postgres in batches with `ON CONFLICT DO NOTHING`. If the queue fills, Postgres fails or hangs, or shutdown runs out of time, rows spill to a JSONL file instead of being lost. Nothing re-imports that file yet. If the file can't be written either, `fraud_ledger_dropped_total` counts the lost rows. In production this would be an outbox table or a Kafka topic.
 
 ## Model results
 
@@ -135,7 +139,7 @@ python -m training.simulate            # writes data/transactions.csv (402k rows
 python -m training.train               # writes models/fraud_lgbm.onnx, reports/
 
 # 2. Full stack: gateway, Redis, Postgres, Prometheus, Grafana
-docker compose up --build
+ADMIN_TOKEN=change-me docker compose up --build   # leave ADMIN_TOKEN out to disable /admin/chaos
 # Grafana: http://localhost:3000 (dashboard "Fraud-scoring gateway")
 
 curl -s localhost:8000/v1/authorize -H 'content-type: application/json' -d '{
@@ -158,9 +162,14 @@ Without Docker, start `redis-server` and run `bench/serve.sh`. If `POSTGRES_DSN`
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `REDIS_URL` | `redis://localhost:6379/0` | Feature store and idempotency keys |
+| `REDIS_URL` | `redis://localhost:6379/0` | Feature store, and idempotency keys unless the next one is set |
+| `IDEMPOTENCY_REDIS_URL` | unset (uses `REDIS_URL`) | Separate Redis for idempotency keys |
 | `POSTGRES_DSN` | unset (in-memory ledger) | Audit ledger |
+| `LEDGER_SPILL_PATH` | `ledger_spill.jsonl` | Where rows go when Postgres can't take them; must be writable |
 | `FEATURE_BUDGET_MS` / `MODEL_BUDGET_MS` | 4 / 3 | Per-stage latency budgets |
+| `IDEMPOTENCY_BUDGET_MS` | 20 | Budget for each idempotency call |
+| `MAX_CLOCK_SKEW_S` | 300 | How far ahead of the server `ts` may be |
+| `MAX_EVENT_AGE_S` | unset (no limit) | How old `ts` may be; set it in production |
 | `MODEL_EXECUTION` | `inline` | `inline` or `thread` (hard timeout) |
 | `DECLINE_THRESHOLD` / `REVIEW_THRESHOLD` | from model metadata | Override the trained operating points |
 | `HARD_AMOUNT_LIMIT`, `HARD_VELOCITY_1M` | 10000, 10 | Deterministic caps |

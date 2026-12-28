@@ -27,6 +27,10 @@ class CircuitBreaker:
     Calls are counted in one-second buckets, so memory stays constant at any RPS.
     While open, ``allow()`` returns False. After ``cooldown_s`` a few probes are
     let through (half-open); ``probes`` successes close it, one failure reopens it.
+
+    Every allowed call must end in ``record_success``, ``record_failure`` or ``release``.
+    As a backstop, probes that never report back expire after another cooldown, so the
+    breaker can't stay half-open forever.
     """
 
     def __init__(
@@ -53,6 +57,7 @@ class CircuitBreaker:
         self._opened_at = 0.0
         self._probes_out = 0
         self._probe_ok = 0
+        self._last_probe_at = 0.0
         self._lock = threading.Lock()
 
     @property
@@ -78,10 +83,21 @@ class CircuitBreaker:
             self._maybe_half_open()
             if self._state == State.closed:
                 return True
-            if self._state == State.half_open and self._probes_out < self._probes:
-                self._probes_out += 1
-                return True
+            if self._state == State.half_open:
+                now = self._clock()
+                if self._probes_out >= self._probes and now - self._last_probe_at >= self._cooldown:
+                    self._probes_out = self._probe_ok
+                if self._probes_out < self._probes:
+                    self._probes_out += 1
+                    self._last_probe_at = now
+                    return True
             return False
+
+    def release(self) -> None:
+        """Give back an allowed call that ended with no verdict, such as a cancelled request."""
+        with self._lock:
+            if self._state == State.half_open and self._probes_out > self._probe_ok:
+                self._probes_out -= 1
 
     def _bucket(self, now: float) -> list[int]:
         sec = math.floor(now)

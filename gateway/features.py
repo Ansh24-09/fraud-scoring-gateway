@@ -111,7 +111,8 @@ class ReferenceFeatureState:
     """In-memory implementation with the exact window semantics of the Lua script.
 
     Window rule: a past event at time t counts toward a window of width W for an
-    event at time T when T - W < t <= T. Events must arrive in time order.
+    event at time T when T - W < t <= T. Events must arrive in time order, each once:
+    only the Lua script handles retries, by leaving the transaction's own entry out.
     """
 
     def __init__(self) -> None:
@@ -155,15 +156,18 @@ class ReferenceFeatureState:
         return assemble(ev, self.observe(ev))
 
 
-# KEYS: card zset, merchant zset, card's seen-merchant set
-# ARGV: ts, lo24, lo1h, lo1m, card member, merchant id, txn id
+# KEYS: card zset, merchant zset, hash of merchant -> txn_id that first used it on this card
+# ARGV: ts, lo24, lo1h, lo1m, card member, merchant id, txn id, card trim bound, merchant trim bound
+# A transaction scored again (a retry after a failure) must see the features it saw the first
+# time, so its own entries are left out. Trimming lags the windows by the allowed clock skew;
+# otherwise one fast clock would delete history that other events still need.
 # Lua numbers are truncated to integers when returned to Redis, so sums go back as strings.
 VELOCITY_LUA = """
-local card_z, merch_z, seen = KEYS[1], KEYS[2], KEYS[3]
+local card_z, merch_z, first = KEYS[1], KEYS[2], KEYS[3]
 local ts, lo24, lo1h, lo1m = tonumber(ARGV[1]), ARGV[2], tonumber(ARGV[3]), tonumber(ARGV[4])
 local member, merchant, txn = ARGV[5], ARGV[6], ARGV[7]
 
-redis.call('ZREMRANGEBYSCORE', card_z, '-inf', lo24)
+redis.call('ZREMRANGEBYSCORE', card_z, '-inf', ARGV[8])
 local items = redis.call('ZRANGEBYSCORE', card_z, '(' .. lo24, ARGV[1], 'WITHSCORES')
 local c1m, c1h, c24 = 0, 0, 0
 local s1h, s24 = 0.0, 0.0
@@ -171,29 +175,34 @@ local last = nil
 local merchants, distinct = {}, 0
 for i = 1, #items, 2 do
   local t = tonumber(items[i + 1])
-  local _, _, amt, m = string.find(items[i], '^[^|]*|([^|]*)|(.*)$')
+  local _, _, id, amt, m = string.find(items[i], '^([^|]*)|([^|]*)|(.*)$')
   amt = tonumber(amt)
-  c24 = c24 + 1
-  s24 = s24 + amt
-  if t > lo1h then
-    c1h = c1h + 1
-    s1h = s1h + amt
-    if not merchants[m] then merchants[m] = true; distinct = distinct + 1 end
-    if t > lo1m then c1m = c1m + 1 end
+  if amt and id ~= txn then
+    c24 = c24 + 1
+    s24 = s24 + amt
+    if t > lo1h then
+      c1h = c1h + 1
+      s1h = s1h + amt
+      if not merchants[m] then merchants[m] = true; distinct = distinct + 1 end
+      if t > lo1m then c1m = c1m + 1 end
+    end
+    if last == nil or t > last then last = t end
   end
-  if last == nil or t > last then last = t end
 end
 
-redis.call('ZREMRANGEBYSCORE', merch_z, '-inf', ARGV[3])
+redis.call('ZREMRANGEBYSCORE', merch_z, '-inf', ARGV[9])
 local mcnt = redis.call('ZCOUNT', merch_z, '(' .. ARGV[3], ARGV[1])
-local is_new = 1 - redis.call('SISMEMBER', seen, merchant)
+local own = redis.call('ZSCORE', merch_z, txn)
+own = own and tonumber(own)
+if own and own > lo1h and own <= ts then mcnt = mcnt - 1 end
+local is_new = redis.call('HSETNX', first, merchant, txn)
+if is_new == 0 and redis.call('HGET', first, merchant) == txn then is_new = 1 end
 
 redis.call('ZADD', card_z, ts, member)
 redis.call('EXPIRE', card_z, 90000)
 redis.call('ZADD', merch_z, ts, txn)
-redis.call('EXPIRE', merch_z, 3700)
-redis.call('SADD', seen, merchant)
-redis.call('EXPIRE', seen, 2592000)
+redis.call('EXPIRE', merch_z, 7200)
+redis.call('EXPIRE', first, 2592000)
 
 local last_s = '-1'
 if last ~= nil then last_s = string.format('%.6f', last) end
@@ -209,15 +218,16 @@ def _fmt(x: float) -> str:
 class RedisFeatureStore:
     """Online feature store. One EVALSHA per authorization."""
 
-    def __init__(self, redis_client) -> None:
+    def __init__(self, redis_client, trim_slack_s: float = 300.0) -> None:
         self._r = redis_client
+        self._slack = trim_slack_s
         self._script = redis_client.register_script(VELOCITY_LUA)
 
     @staticmethod
     def keys_for(ev: Event) -> list[str]:
         # Hash tags keep a card's keys on one slot if this ever runs on Redis Cluster.
         # The merchant key is separate, so on a cluster it would need its own call.
-        return [f"v:{{{ev.card_id}}}:z", f"v:m:{ev.merchant_id}:z", f"v:{{{ev.card_id}}}:seen"]
+        return [f"v:{{{ev.card_id}}}:z", f"v:m:{ev.merchant_id}:z", f"v:{{{ev.card_id}}}:first"]
 
     async def observe(self, ev: Event) -> Aggregates:
         # The card member encodes txn_id so a retried request re-adds the same member
@@ -233,6 +243,8 @@ class RedisFeatureStore:
                 member,
                 ev.merchant_id,
                 ev.txn_id,
+                _fmt(ev.ts - DAY - self._slack),
+                _fmt(ev.ts - HOUR - self._slack),
             ],
         )
         last = float(res[6])

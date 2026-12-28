@@ -15,7 +15,7 @@ bench/serve.sh                           # run locally, needs Redis
 docker compose up --build                # full stack with Postgres, Prometheus, Grafana
 ```
 
-- **Skipped tests are not a pass.** Without Redis, 15 of 21 tests skip and pytest still exits 0. The two Postgres tests also need `TEST_POSTGRES_DSN`. Use `pytest -q -rs` to see what was skipped, and say so when reporting results.
+- **Skipped tests are not a pass.** Without Redis most tests skip and pytest still exits 0. The two Postgres tests also need `TEST_POSTGRES_DSN`. `.claude/skills/full-check/scripts/full_check.sh` starts temporary servers, runs lint and every test, and fails on any skip; use it before calling a change done.
 - Tests flush Redis DB 15, or whatever `TEST_REDIS_URL` points to. Never point it at a DB with data you need.
 - If `redis-server` or Postgres isn't on PATH, look in `.stack/bin` (local and untracked, so it may not exist).
 
@@ -24,10 +24,13 @@ docker compose up --build                # full stack with Postgres, Prometheus,
 - **Hard checks come first.** Blocklists, sanctions, the amount cap and the velocity cap decline before the model runs. The model must never override them.
 - **Features have two implementations** in `gateway/features.py`: `VELOCITY_LUA` (online) and `ReferenceFeatureState` (training). Change both together and keep the parity test passing.
 - **Changing `FEATURE_NAMES` requires retraining.** The gateway refuses to start if the list differs from the one in `models/fraud_lgbm.json`. Order matters: the first six features come from the request alone, and `request_only_row` sets everything after them to NaN when Redis is down.
-- **Velocity stays one atomic Lua call.** Don't add Redis round trips to it. `txn_id` stays in the card and merchant window members so that retries don't double-count.
+- **Velocity stays one atomic Lua call.** Don't add Redis round trips to it. `txn_id` stays in the card and merchant window members so that retries don't double-count, and the script leaves a transaction's own entry out.
 - **Nothing slow on the hot path.** The default `MODEL_EXECUTION=inline` runs ONNX on the event loop, so any blocking call in `authorize` or `decide` stalls every request in that worker. Ledger writes stay in the background task.
-- **Dependencies fail soft.** A slow or broken model falls back to rules (`rules_fallback`); a feature store failure gives `degraded`. New dependency calls in the pipeline need a latency budget, a breaker and a `FALLBACKS` metric label.
+- **Dependencies fail soft.** A slow or broken model falls back to rules (`rules_fallback`); a feature store failure gives `degraded`; an idempotency failure means deciding without duplicate protection. Every allowed breaker call must end in `record_success`, `record_failure` or `release`. New dependency calls in the pipeline need a latency budget, a breaker and a `FALLBACKS` metric label.
 - **Breakers trip on failure rate, not count.** A count-based breaker flapped at 1,500 TPS and sent 95% of traffic to the fallback.
+- **Idempotency is keyed on `txn_id`**, never on the `Idempotency-Key` header alone, or callers could get a transaction rescored.
+- **Ledger rows are written, spilled or counted as dropped**, including at shutdown. `record()` must never raise.
+- **Redis runs with `noeviction`.** Evicting velocity keys silently hides fraud.
 - **Ledger schema creation keeps its advisory lock**, because several workers start at once. `CREATE TABLE IF NOT EXISTS` won't alter an existing table, so column changes need a migration.
 - **Split training data by time, never randomly.** A random split leaks future velocity.
 

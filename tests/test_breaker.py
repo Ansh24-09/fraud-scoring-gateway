@@ -70,3 +70,26 @@ def test_old_failures_age_out():
     c.t = 20
     b.record_failure()
     assert b.state == State.closed
+
+
+def _half_open():
+    b, c = make(min_calls=1)
+    b.record_failure()
+    c.t = 6
+    assert b.allow() and b.allow() and not b.allow()
+    return b, c
+
+
+def test_released_probe_can_be_used_again():
+    b, _ = _half_open()
+    b.release()
+    assert b.allow() and not b.allow()
+
+
+def test_lost_probes_expire():
+    b, c = _half_open()  # both probes vanish without reporting a result
+    c.t = 11.5
+    assert b.allow() and b.allow()
+    b.record_success()
+    b.record_success()
+    assert b.state == State.closed
