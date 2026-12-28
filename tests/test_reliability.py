@@ -298,3 +298,35 @@ def test_hung_postgres_write_times_out_and_spills(tmp_path):
 
     assert asyncio.run(run()) == [50]
     assert sorted(spilled(spill)) == list(range(50))
+
+
+# --- Redis connections -------------------------------------------------------
+
+
+def test_a_late_redis_reply_does_not_cost_the_connection(redis_url):
+    """Cancelling a late call drops its connection, so the next request pays for a new one and is late too."""
+    r = redis.Redis.from_url(redis_url)
+    with make_client(redis_url, idempotency_redis_url=DEAD_REDIS, feature_budget_ms=30) as c:
+        assert post(c, txn("w1")).json()["path"] != "degraded"
+        opened = r.info("stats")["total_connections_received"]
+        r.client_pause(150)
+        assert post(c, txn("w2")).json()["path"] == "degraded"
+        time.sleep(0.3)
+        assert post(c, txn("w3")).json()["path"] != "degraded"
+        assert r.info("stats")["total_connections_received"] == opened
+
+
+def test_startup_opens_connections_and_loads_the_script(redis_url):
+    r = redis.Redis.from_url(redis_url)
+    r.script_flush()
+    before = r.info("clients")["connected_clients"]
+    with make_client(redis_url) as c:
+        assert r.info("clients")["connected_clients"] >= before + 2
+        assert r.script_exists(c.app.state.pipeline.store._script.sha) == [True]
+
+
+def test_startup_does_not_wait_for_a_dead_redis():
+    t = time.perf_counter()
+    with make_client(DEAD_REDIS) as c:
+        assert c.get("/healthz").status_code == 200
+    assert time.perf_counter() - t < 3

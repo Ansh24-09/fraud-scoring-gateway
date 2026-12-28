@@ -55,6 +55,7 @@ class Pipeline:
         )
         self.model_breaker = CircuitBreaker("model", **kw)
         self.feature_breaker = CircuitBreaker("features", **kw)
+        self._feature_calls: set[asyncio.Task] = set()  # the event loop keeps only weak references
         for b in (self.model_breaker, self.feature_breaker):
             metrics.BREAKER_STATE.labels(b.name).set(0)
 
@@ -66,6 +67,33 @@ class Pipeline:
             settings.review_threshold if settings.review_threshold is not None else th.get("review", 0.35)
         )
 
+    def _feature_call_done(self, task: asyncio.Task) -> None:
+        self._feature_calls.discard(task)
+        if not task.cancelled():
+            task.exception()  # mark as seen: nobody awaits a call that came in late
+
+    async def _row_within_budget(self, ev: Event) -> np.ndarray:
+        """Like wait_for, but a late call is left to finish instead of being cancelled.
+
+        Cancelling would make redis-py drop the connection. Opening a new one can take longer
+        than the whole budget, so one slow reply would make the following requests late too.
+        """
+        # Eager start sends the command right away instead of on the next turn of the event loop.
+        task = asyncio.Task(self.store.row(ev), loop=asyncio.get_running_loop(), eager_start=True)
+        if not task.done():
+            self._feature_calls.add(task)
+            task.add_done_callback(self._feature_call_done)
+            await asyncio.wait({task}, timeout=self.s.feature_budget_ms / 1000.0)
+            # If the event loop itself was busy, the reply may already be here, waiting to be
+            # read. A few turns of the loop pick it up; they cost nothing if Redis is slow.
+            for _ in range(5):
+                if task.done():
+                    break
+                await asyncio.sleep(0)
+            else:
+                raise TimeoutError
+        return task.result()
+
     async def _features(self, ev: Event) -> tuple[np.ndarray, bool]:
         """Returns (row, ok). ok=False means velocity features are missing."""
         if not self.feature_breaker.allow():
@@ -73,7 +101,7 @@ class Pipeline:
             return request_only_row(ev), False
         t = time.perf_counter()
         try:
-            row = await asyncio.wait_for(self.store.row(ev), timeout=self.s.feature_budget_ms / 1000.0)
+            row = await self._row_within_budget(ev)
         except (TimeoutError, RedisError, OSError) as e:
             self.feature_breaker.record_failure()
             metrics.FALLBACKS.labels("feature_timeout" if isinstance(e, TimeoutError) else "feature_error").inc()
