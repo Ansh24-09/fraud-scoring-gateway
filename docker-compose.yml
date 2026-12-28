@@ -36,12 +36,12 @@ services:
     healthcheck: {test: ["CMD", "pg_isready", "-U", "fraud"], interval: 2s, retries: 20}
 
   prometheus:
-    image: prom/prometheus:v3.5.0
+    image: prom/prometheus:v3.13.7
     volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
     ports: ["127.0.0.1:9090:9090"]
 
   grafana:
-    image: grafana/grafana:12.1.0
+    image: grafana/grafana:12.4.18
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
