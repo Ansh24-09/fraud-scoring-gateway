@@ -23,7 +23,7 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
                         POST /v1/authorize
                                 │
                 ┌───────────────▼────────────────┐
-                │ idempotency key (Redis SET NX) │──replay──▶ stored decision
+                │ idempotency: txn_id (SET NX)   │──replay──▶ stored decision
                 └───────────────┬────────────────┘
                                 │
                 ┌───────────────▼────────────────┐
@@ -77,9 +77,9 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 
 **No training/serving skew.** Training builds features by replaying transactions through `ReferenceFeatureState`, a plain Python version of the exact window rules. `tests/test_features_parity.py` replays the same events through Redis and asserts both versions agree on every feature.
 
-**Latency budgets and a rate-based breaker.** Each stage has its own budget. A slow call falls back on its own, and a dependency that is truly sick trips the breaker, after which it costs nothing on the hot path. The first breaker counted failures ("20 in 5 s"). At 1,500 TPS, a harmless 0.5% timeout rate kept it flapping and sent **95%** of traffic to the fallback. It now trips on failure *rate* (50% over at least 50 calls in a rolling 10 s), and the healthy fallback rate is 0.04%.
+**Latency budgets and a rate-based breaker.** Each stage has its own budget. A slow call falls back on its own, and a dependency that is truly sick trips the breaker, after which it costs nothing on the hot path. The first breaker counted failures ("20 in 5 s"). At 1,500 TPS, a harmless 0.5% timeout rate kept it flapping and sent **95%** of traffic to the fallback. It now trips on failure *rate* (50% over at least 50 calls in a rolling 10 s), and the healthy fallback rate is 0.04%. (The run behind the 95% is not saved in `reports/`.)
 
-**Inline inference vs. a thread pool.** Running ONNX on a thread pool gives a hard timeout, but at 1,500 TPS the thread hop and event-loop wake-up cost far more than the 11 µs inference. Under load that produced 59% timeouts. The default is now `MODEL_EXECUTION=inline`: inference runs on the event loop, and a call over budget still counts toward the breaker. The cost is that a model that suddenly turns slow blocks the loop until the breaker opens. The chaos run below shows this: p99 jumps to 78 ms for that window. `MODEL_EXECUTION=thread` bounds every call instead, for heavier models.
+**Inline inference vs. a thread pool.** Running ONNX on a thread pool gives a hard timeout, but at 1,500 TPS the thread hop and event-loop wake-up cost far more than the 11 µs inference. Under load that produced 59% timeouts (that run is not saved in `reports/` either). The default is now `MODEL_EXECUTION=inline`: inference runs on the event loop, and a call over budget still counts toward the breaker. The cost is that a model that suddenly turns slow blocks the loop until the breaker opens. The chaos run below shows this: p99 jumps to 78 ms for that window. `MODEL_EXECUTION=thread` bounds every call instead, for heavier models.
 
 **Thresholds come from validation, not guesses.** REVIEW (step-up authentication such as 3-D Secure) is set at a 1% false-positive rate and DECLINE at 0.1%, both on a validation window. They are stored in `models/fraud_lgbm.json` next to the model. The gateway refuses to load a model whose feature list differs from the code's.
 
@@ -87,16 +87,18 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 
 ## Model results
 
-Time-based split on 402k transactions (1.2% fraud): train on days 2–19, validate on days 20–22, test on the last 8 days (107k transactions). A random split would leak each card's future velocity into training.
+Time-based split of 402k simulated transactions (1.2% fraud). Day 1 (13k) is dropped because it has no velocity history, which leaves 389k: train on days 2–19 (241k), validate on days 20–22 (40k), test on the last 8 days (107k). A random split would leak each card's future velocity into training.
 
 | Held-out test | LightGBM | Rules baseline |
 |---|---|---|
 | PR-AUC | **0.900** | 0.380 |
 | ROC-AUC | 0.994 | 0.902 |
 | Recall at the same FPR (0.44%) | **86.7%** (precision 70.8%) | 38.9% (precision 52.1%) |
-| DECLINE operating point | recall 80.9%, precision 89.4%, FPR 0.12% | recall 12.4%, precision 77.0% |
+| DECLINE operating point | recall 80.9%, precision 89.4%, FPR 0.12% | recall 12.4%, precision 77.0%, FPR 0.05% |
 
-Recall by fraud pattern at the REVIEW threshold:
+For the "same FPR" row, the model's cut-off was chosen on the test set to match the rules' false-positive rate. The gateway's own thresholds come from the validation days.
+
+Recall by fraud pattern, each scorer at its own REVIEW threshold. The false-positive rates differ (0.89% for the model, 0.44% for the rules), so this is not a like-for-like comparison:
 
 | Scenario | Model | Rules | n |
 |---|---|---|---|
@@ -105,7 +107,7 @@ Recall by fraud pattern at the REVIEW threshold:
 | Merchant breach (many cards, one merchant, one hour) | 83.9% | 33.4% | 422 |
 | Stealth (one mildly unusual charge) | 51.9% | 0.0% | 27 |
 
-The most important features by gain are `merch_cnt_1h`, `card_distinct_merch_1h`, `is_new_merchant`, `is_foreign`, `card_cnt_1m` and `secs_since_last`. All are velocity features, which is why the online feature store matters. Full output is in `reports/training_metrics.json`.
+The most important features by gain are `merch_cnt_1h`, `card_distinct_merch_1h`, `is_new_merchant`, `is_foreign`, `card_cnt_1m` and `secs_since_last`. All except `is_foreign`, which comes from the request itself, are velocity features, which is why the online feature store matters. Full output is in `reports/training_metrics.json`.
 
 ## Load test results
 
@@ -122,12 +124,14 @@ Setup: 2 uvicorn workers, Redis, Postgres ledger and the load generator, all on 
 | 1,000 TPS, model always +5 ms (inline mode) | 30,000 | 0 | 1.7 ms | 78.3 ms | 302.2 ms | 2.6 ms | 99.6% |
 | 2,500 TPS overload | 75,000 | 872 | 7.4 ms | 1,054 ms | 1,993 ms | 36.3 ms | 63.3% |
 
+Each row is one run, saved in `reports/bench/`. They were recorded on 2026-12-18, before the later changes to idempotency, the ledger and feature timeouts, and have not been repeated on this setup since.
+
 What these show:
 
 * **Healthy:** the p99 stays inside a 10 ms budget at 1,500 TPS. The p99.9 (14.5 ms) does not, and on this shared box most of the gap is the client and the server competing for CPU. In-service p99.9 is 3.3 ms.
 * **Spiky model (thread mode):** 50 ms spikes never reach the client, because the 3 ms budget cuts them off. The 17.6% fallback rate is higher than the 3% of injected spikes, because under load some healthy calls also miss the 3 ms budget on the thread hop. That cost is why inline is the default.
-* **Model always slow (inline mode):** the breaker opens after about 50 calls and the rules take over (99.6%). The p99 of 78 ms comes from the calls that blocked the loop before the breaker opened, and from half-open probes. This is the trade-off for inline mode.
-* **Overload:** past about 2,000 TPS this box saturates. Redis calls blow their budget, the feature breaker opens and requests are served by request-only rules (`degraded`) rather than failing outright. 872 requests (1.2%) still failed. The next steps would be admission control (shedding load early with a 429) and more workers on separate cores.
+* **Model always slow (inline mode):** the breaker opens after about 50 calls and the rules take over (99.6% of requests, including 0.3% on request-only rules because the feature call was late or its breaker was open). The p99 of 78 ms comes from the calls that blocked the loop before the breaker opened, and from half-open probes. This is the trade-off for inline mode.
+* **Overload:** at 2,500 TPS this box is saturated. There are no saved runs between 1,500 and 2,500 TPS, so the exact limit is unknown. Redis calls blow their budget, the feature breaker opens and requests are served by request-only rules (`degraded`) rather than failing outright. 872 requests (1.2%) still failed; the latency percentiles and the fallback rate cover only the requests that succeeded. The next steps would be admission control (shedding load early with a 429) and more workers on separate cores.
 
 ## Run it
 
