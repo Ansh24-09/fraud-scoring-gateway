@@ -58,6 +58,7 @@ python -m training.reference  # then this, or gateway.drift refuses the new mode
 
 ## Conventions
 
+- CI also builds the image and runs `deploy/caddy/verify.py` against the whole production setup. The Python version is set in the `Dockerfile`, the workflows and the lock files; change them together.
 - Runtime settings go in `gateway/config.py`, read from env vars. Add new ones to the README table.
 - `requirements.txt` is serving only (it is what the Docker image installs). Training, test and lint packages go in `requirements-dev.txt`. Edit `requirements*.in` and recompile the hashed `.txt` lock files; never edit those by hand.
 - Don't edit benchmark or model numbers in the README by hand; rerun `bench/loadtest.py` or training and quote the output.
