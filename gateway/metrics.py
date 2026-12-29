@@ -6,6 +6,8 @@ With several uvicorn workers, set PROMETHEUS_MULTIPROC_DIR to an empty directory
 
 from prometheus_client import Counter, Gauge, Histogram
 
+from .schemas import Decision, DecisionPath
+
 # Fine-grained buckets: the interesting range for this service is 0.5 to 20 ms.
 LAT_BUCKETS = (0.0005, 0.001, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.05, 0.1, 0.5)
 
@@ -25,3 +27,22 @@ CALLER_REQUESTS = Counter("fraud_caller_requests_total", "Authenticated requests
 LEDGER_WRITTEN = Counter("fraud_ledger_rows_total", "Rows written to the audit ledger")
 LEDGER_SPILLED = Counter("fraud_ledger_spilled_total", "Rows spilled to disk instead of Postgres")
 LEDGER_DROPPED = Counter("fraud_ledger_dropped_total", "Rows lost because the spill file could not be written")
+
+# Create every series at 0. Prometheus can't see the first event of a series that appears together
+# with it, so without this a rare failure would never show up in rate().
+for _d in Decision:
+    for _p in DecisionPath:
+        DECISIONS.labels(_d.value, _p.value)
+for _r in (
+    "feature_breaker_open",
+    "feature_timeout",
+    "feature_error",
+    "no_model",
+    "model_breaker_open",
+    "model_over_budget",
+    "model_timeout",
+    "model_error",
+):
+    FALLBACKS.labels(_r)
+for _r in ("breaker_open", "timeout", "error", "not_stored"):
+    IDEMPOTENCY_SKIPPED.labels(_r)
