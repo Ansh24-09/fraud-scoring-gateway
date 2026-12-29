@@ -128,3 +128,8 @@ def test_a_limit_below_one_is_refused(monkeypatch, raw):
     monkeypatch.setenv("MAX_CONCURRENT_REQUESTS", raw)
     with pytest.raises(ValueError, match="MAX_CONCURRENT_REQUESTS"):
         Settings()
+
+
+def test_the_default_limit(monkeypatch):
+    monkeypatch.delenv("MAX_CONCURRENT_REQUESTS", raising=False)
+    assert Settings().max_concurrent_requests == 16
