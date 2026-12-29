@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
 from . import metrics
+from .admission import Admission
 from .auth import AuthenticatedRoute, Authenticator
 from .breaker import CircuitBreaker
 from .config import Settings, load_settings
@@ -61,6 +62,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         # First, so that a gateway with bad authentication settings stops before it opens anything.
         app.state.auth = Authenticator(s.api_keys, s.allow_anonymous)
+        app.state.admission = Admission(s.max_concurrent_requests)
         r = aioredis.from_url(s.redis_url, decode_responses=True, max_connections=256)
         idem_r = r
         if s.idempotency_redis_url:
@@ -117,34 +119,35 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def authorize(
         req: AuthRequest, request: Request, idempotency_key: str | None = Header(default=None, max_length=255)
     ):
-        now = time.time()
-        if req.ts > now + s.max_clock_skew_s:
-            raise HTTPException(422, "ts is in the future")
-        idem: IdempotencyGate = request.app.state.idem
-        fp = IdempotencyStore.fingerprint(req.model_dump(mode="json"))
-        try:
-            prior, owned = await idem.claim(req.txn_id, fp, idempotency_key)
-        except IdempotencyConflict:
-            raise HTTPException(422, "txn_id or idempotency key reused with a different request body") from None
-        except InFlight:
-            raise HTTPException(409, "this transaction is still in flight") from None
-        if prior is not None:
-            metrics.IDEMPOTENT_REPLAYS.inc()
-            return {**prior, "replayed": True}
-        # After the replay lookup, so that a late retry still gets its original decision.
-        if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
+        with request.app.state.admission:
+            now = time.time()
+            if req.ts > now + s.max_clock_skew_s:
+                raise HTTPException(422, "ts is in the future")
+            idem: IdempotencyGate = request.app.state.idem
+            fp = IdempotencyStore.fingerprint(req.model_dump(mode="json"))
+            try:
+                prior, owned = await idem.claim(req.txn_id, fp, idempotency_key)
+            except IdempotencyConflict:
+                raise HTTPException(422, "txn_id or idempotency key reused with a different request body") from None
+            except InFlight:
+                raise HTTPException(409, "this transaction is still in flight") from None
+            if prior is not None:
+                metrics.IDEMPOTENT_REPLAYS.inc()
+                return {**prior, "replayed": True}
+            # After the replay lookup, so that a late retry still gets its original decision.
+            if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
+                if owned:
+                    await idem.release(req.txn_id)
+                raise HTTPException(422, "ts is too old")
+            try:
+                resp = await request.app.state.pipeline.decide(req)
+            except BaseException:
+                if owned:
+                    await idem.release(req.txn_id)
+                raise
             if owned:
-                await idem.release(req.txn_id)
-            raise HTTPException(422, "ts is too old")
-        try:
-            resp = await request.app.state.pipeline.decide(req)
-        except BaseException:
-            if owned:
-                await idem.release(req.txn_id)
-            raise
-        if owned:
-            await idem.complete(req.txn_id, fp, resp)
-        return resp
+                await idem.complete(req.txn_id, fp, resp)
+            return resp
 
     app.include_router(protected)
 

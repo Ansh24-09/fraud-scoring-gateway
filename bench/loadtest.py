@@ -69,6 +69,7 @@ async def _run(url: str, rows: list[dict], rps: float, start_at: float, run_id: 
     paths: Counter = Counter()
     decisions: Counter = Counter()
     errors = 0
+    shed_ms: list[float] = []
     key = _api_key()
     headers = {"X-API-Key": key} if key else None
     conn = aiohttp.TCPConnector(limit=512)
@@ -93,6 +94,10 @@ async def _run(url: str, rows: list[dict], rps: float, start_at: float, run_id: 
             }
             try:
                 async with sess.post(url, json=body) as resp:
+                    if resp.status == 503:  # overload protection: refused on purpose, so not an error
+                        await resp.read()  # or aiohttp would close the connection
+                        shed_ms.append((time.perf_counter() - scheduled) * 1000)
+                        return
                     if resp.status != 200:
                         await check_refused(resp)
                     data = await resp.json()
@@ -110,7 +115,14 @@ async def _run(url: str, rows: list[dict], rps: float, start_at: float, run_id: 
             decisions[data["decision"]] += 1
 
         await asyncio.gather(*(one(i, r) for i, r in enumerate(rows)))
-    return {"lat": lat_ms, "server": server_ms, "paths": dict(paths), "decisions": dict(decisions), "errors": errors}
+    return {
+        "lat": lat_ms,
+        "server": server_ms,
+        "paths": dict(paths),
+        "decisions": dict(decisions),
+        "errors": errors,
+        "shed_ms": shed_ms,
+    }
 
 
 def _worker(args) -> dict:
@@ -158,6 +170,7 @@ def main() -> None:
     if refused:
         sys.exit(f"Load test stopped, no results saved: {refused}")
     lat = np.array([x for p in parts for x in p["lat"]])
+    refused_ms = [x for p in parts for x in p["shed_ms"]]
     srv = np.array([x for p in parts for x in p["server"]])
     paths: Counter = Counter()
     decisions: Counter = Counter()
@@ -177,6 +190,8 @@ def main() -> None:
         "requests": total,
         "ok": done,
         "errors": errors,
+        "shed": len(refused_ms),
+        "shed_ms": {"p50": pct(refused_ms, 50), "p99": pct(refused_ms, 99)},
         "client_ms": {
             "p50": pct(lat, 50),
             "p95": pct(lat, 95),

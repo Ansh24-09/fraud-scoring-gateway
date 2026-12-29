@@ -66,6 +66,9 @@ class Settings:
     # Looser than the stage budgets: giving up here costs duplicate protection for that request.
     idempotency_budget_ms: float = field(default_factory=lambda: _env_float("IDEMPOTENCY_BUDGET_MS", 20.0))
 
+    # Decisions one worker makes at the same time; further requests get a 503 (see gateway/admission.py).
+    max_concurrent_requests: int = field(default_factory=lambda: _env_int("MAX_CONCURRENT_REQUESTS", 32))
+
     # Decision thresholds on the fraud probability. When unset, the thresholds chosen
     # at training time (stored next to the model) are used.
     decline_threshold: float | None = field(default_factory=lambda: _env_opt_float("DECLINE_THRESHOLD"))
@@ -111,6 +114,8 @@ class Settings:
         age = self.max_event_age_s
         if age is not None and not (math.isfinite(age) and age >= 0):
             raise ValueError("MAX_EVENT_AGE_S must be zero or more seconds, or off")
+        if self.max_concurrent_requests < 1:
+            raise ValueError("MAX_CONCURRENT_REQUESTS must be 1 or more")
 
 
 def load_settings() -> Settings:

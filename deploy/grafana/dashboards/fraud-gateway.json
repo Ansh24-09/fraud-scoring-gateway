@@ -2,7 +2,7 @@
   "uid": "fraud-gateway",
   "title": "Fraud-scoring gateway",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -629,7 +629,7 @@
     {
       "id": 13,
       "type": "stat",
-      "title": "Refused / s",
+      "title": "Bad keys / s",
       "description": "Requests without a valid API key.",
       "datasource": {
         "type": "prometheus",
@@ -714,8 +714,8 @@
     {
       "id": 15,
       "type": "timeseries",
-      "title": "Refused by reason",
-      "description": "missing: no X-API-Key header. invalid: a key that isn't in API_KEYS.",
+      "title": "Refused requests",
+      "description": "missing: no X-API-Key header. invalid: a key that isn't in API_KEYS. overloaded: the worker was at MAX_CONCURRENT_REQUESTS.",
       "datasource": {
         "type": "prometheus",
         "uid": "prom"
@@ -741,6 +741,15 @@
           "refId": "A",
           "expr": "sum(rate(fraud_auth_failures_total[1m])) by (reason)",
           "legendFormat": "{{reason}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(fraud_shed_total[1m]))",
+          "legendFormat": "overloaded",
           "datasource": {
             "type": "prometheus",
             "uid": "prom"
