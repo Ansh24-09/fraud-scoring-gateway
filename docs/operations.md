@@ -257,6 +257,14 @@ More than 50 requests in 5 minutes had a missing or wrong key.
 1. Did a key change recently? Ask the callers. The proxy's log (`dc logs caddy`) may show where the requests come from.
 2. If it is nobody you know, block the address in the firewall. Guessing a key is hopeless, so the danger is load, not a break-in.
 
+### CardNumbersRefused
+
+A caller sends an ID that looks like a real card number. The gateway refuses it, so these payments are neither scored nor recorded.
+
+1. Ask the caller what they put in that field. Don't ask them to send you an example.
+2. If it is a real card number, they must stop and send a token instead. Card numbers may be in their own logs too.
+3. If it is a harmless ID made of 13 to 19 digits, the check is wrong about it. Set `CARD_NUMBER_FIELDS` in `.env` to the fields that should still be checked, without this one, and run `dc up -d --wait`.
+
 ### AuditRowsLost
 
 **Decisions were made that have no record anywhere.** Postgres could not take the rows, and the spill file could not be written.

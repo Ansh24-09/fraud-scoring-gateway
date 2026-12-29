@@ -80,6 +80,15 @@ groups:
           description: "A caller has the wrong key, or someone is guessing."
           runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#authfailuresspiking
 
+      - alert: CardNumbersRefused
+        expr: sum by (caller, field) (increase(fraud_card_numbers_refused_total[15m])) > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.caller }} sends a {{ $labels.field }} that looks like a real card number"
+          description: "These payments are refused and not recorded."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#cardnumbersrefused
+
   - name: ledger
     rules:
       # Also sees a counter that is already above 0 when Prometheus first reads it.

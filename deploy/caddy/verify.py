@@ -30,6 +30,8 @@ services:
     ports: !override ["127.0.0.1:{HTTP}:80", "127.0.0.1:{HTTPS}:443"]
   grafana:
     ports: !override ["127.0.0.1:{GRAFANA}:3000"]
+  alertmanager:
+    ports: !reset []
   gateway:
     environment:
       WORKERS: ${{TEST_WORKERS:-2}}
@@ -84,7 +86,7 @@ class Stack:
 
     def compose(self, *args: str, check: bool = True, **env: str) -> subprocess.CompletedProcess:
         cmd = ["docker", "compose", "-p", PROJECT, "--project-directory", str(ROOT), "--env-file", str(self.env_file)]
-        for f in (ROOT / "docker-compose.yml", ROOT / "docker-compose.prod.yml", self.override):
+        for f in (*(ROOT / f"docker-compose{x}.yml" for x in ("", ".prod", ".ops")), self.override):
             cmd += ["-f", str(f)]
         r = subprocess.run([*cmd, *args], capture_output=True, text=True, env=self.clean_env | env)
         if check and r.returncode:

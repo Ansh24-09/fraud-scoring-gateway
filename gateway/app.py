@@ -64,6 +64,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        metrics.forget_dead_workers()
         # First, so that a gateway with bad authentication settings stops before it opens anything.
         app.state.auth = Authenticator(s.api_keys, s.allow_anonymous)
         app.state.admin_token = s.admin_token

@@ -173,6 +173,16 @@ tests:
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 60m
         exp_samples: [{labels: '{alertname="AuthFailuresSpiking"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "card numbers"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_card_numbers_refused_total{caller="shop",field="card_id"}', values: '0x50 0+1x190'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="CardNumbersRefused"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
   - name: "rows lost"
     interval: 1m
     input_series:

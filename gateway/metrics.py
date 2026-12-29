@@ -4,9 +4,25 @@ With several uvicorn workers, set PROMETHEUS_MULTIPROC_DIR to an empty directory
 /metrics aggregates every worker instead of reporting whichever one answered.
 """
 
+import os
+from pathlib import Path
+
 from prometheus_client import Counter, Gauge, Histogram
 
 from .schemas import Decision, DecisionPath, Mode
+
+
+def forget_dead_workers() -> None:
+    """Remove the "live" gauges of workers that are gone. uvicorn replaces a crashed worker without telling us."""
+    directory = os.getenv("PROMETHEUS_MULTIPROC_DIR")
+    for f in Path(directory).glob("gauge_live*_*.db") if directory else ():
+        try:
+            os.kill(int(f.stem.rpartition("_")[2]), 0)
+        except ProcessLookupError:
+            f.unlink(missing_ok=True)
+        except (ValueError, PermissionError):
+            pass  # not a worker's file, or a running process of someone else
+
 
 # Fine-grained buckets: the interesting range for this service is 0.5 to 20 ms.
 LAT_BUCKETS = (0.0005, 0.001, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.05, 0.1, 0.5)

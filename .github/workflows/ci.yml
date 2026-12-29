@@ -21,6 +21,10 @@ jobs:
         with: {python-version: "3.13", cache: pip, cache-dependency-path: requirements-dev.txt}
       - run: pip install --require-hashes -r requirements-dev.txt
       - run: ruff check .
+      - name: Alert rules
+        run: >-
+          docker run --rm -v "$PWD/deploy/alerts:/alerts:ro" --entrypoint promtool prom/prometheus:v3.13.7
+          test rules /alerts/rules.test.yml
       - run: pytest -q
         env:
           TEST_POSTGRES_DSN: postgresql://fraud:fraud@localhost:5432/fraud

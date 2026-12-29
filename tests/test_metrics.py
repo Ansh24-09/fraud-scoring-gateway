@@ -1,13 +1,14 @@
 """The dashboard and the metrics behind it."""
 
 import json
+import os
 import re
 import subprocess
 import sys
 
 from prometheus_client import REGISTRY
 
-from gateway import app  # noqa: F401  (registers every metric)
+from gateway import app, metrics  # noqa: F401  (app registers every metric)
 from gateway.config import ROOT
 from gateway.schemas import Decision, DecisionPath, Mode
 
@@ -58,3 +59,18 @@ def test_counters_start_at_zero():
         for p in DecisionPath:
             for m in Mode:
                 assert f'fraud_decisions_total{{decision="{d.value}",mode="{m.value}",path="{p.value}"}} 0.0' in out
+
+
+def test_a_crashed_worker_does_not_leave_its_state_behind(tmp_path, monkeypatch):
+    """Otherwise the breaker it had open would look open until the container is recreated."""
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    gone, counter = tmp_path / f"gauge_livemax_{dead.pid}.db", tmp_path / f"counter_{dead.pid}.db"
+    alive = tmp_path / f"gauge_livemax_{os.getpid()}.db"
+    for f in (gone, counter, alive):
+        f.touch()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    metrics.forget_dead_workers()
+    assert not gone.exists() and alive.exists() and counter.exists()  # what it counted still happened
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR")
+    metrics.forget_dead_workers()
