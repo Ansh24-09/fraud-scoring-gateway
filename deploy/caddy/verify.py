@@ -290,9 +290,12 @@ def check_monitoring(stack: Stack) -> None:
     check("Grafana refuses admin/admin", r == "401", r)
     r = curl("-u", f"admin:{stack.grafana_password}", f"{base}/api/search")
     check("Grafana shows the dashboard to the admin", "Fraud-scoring gateway" in r)
-    time.sleep(6)
-    r = stack.sh("prometheus", "wget -qO- 'http://127.0.0.1:9090/api/v1/query?query=up'")
-    check("Prometheus scrapes the gateway", '"1"]' in r.stdout, r.stderr.strip())
+    # Only the gateway counts: other services are scraped too. A slow machine needs a while for the first scrape.
+    query = "http://127.0.0.1:9090/api/v1/query?query=up%7Bjob%3D%22fraud-gateway%22%7D"
+    deadline = time.monotonic() + 60
+    while '"1"]' not in (r := stack.sh("prometheus", f"wget -qO- '{query}'")).stdout and time.monotonic() < deadline:
+        time.sleep(1)
+    check("Prometheus scrapes the gateway", '"1"]' in r.stdout, r.stdout.strip() or r.stderr.strip())
 
 
 def check_overload(stack: Stack, auth: str) -> None:
