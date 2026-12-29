@@ -3,3 +3,6 @@ data/
 .git/
 **/__pycache__
 reports/
+.env
+.env.*
+!.env.example

@@ -1,0 +1,33 @@
+# Checks the locked Python packages against the public vulnerability database, also when nothing has
+# changed here. It needs no secrets and must not get any: pull requests can change what it runs.
+name: audit
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # --disable-pip: read the lock files, without installing or running anything from them.
+      AUDIT: pip-audit --require-hashes --disable-pip --progress-spinner off
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - run: pip install --require-hashes -r requirements-audit.txt
+      - name: Serving packages and the scanner
+        run: $AUDIT -r requirements.txt -r requirements-audit.txt
+      # Not in the Docker image. The exceptions had no fixed release on 2026-12-29; remove them when there is one.
+      #   CVE-2026-92786 (lightgbm): SHAP on a malicious model file. We only load models we have just trained.
+      #   CVE-2026-137940 (pillow): ImageMath on a malicious image. Only matplotlib uses Pillow, to write PNGs.
+      - name: Development packages
+        if: ${{ !cancelled() }}
+        run: $AUDIT -r requirements-dev.txt --ignore-vuln CVE-2026-92786 --ignore-vuln CVE-2026-137940
