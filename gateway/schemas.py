@@ -38,6 +38,11 @@ class DecisionPath(StrEnum):
     degraded = "degraded"  # feature store unavailable, request-only rules
 
 
+class Mode(StrEnum):
+    enforce = "enforce"  # callers get the real decision
+    watch = "watch"  # callers always get APPROVE; the real decision is recorded and sent as would_decide
+
+
 class AuthRequest(BaseModel):
     txn_id: str = Field(min_length=1, max_length=64, pattern=ID_PATTERN)
     card_id: str = Field(min_length=1, max_length=64, pattern=ID_PATTERN)
@@ -54,10 +59,15 @@ class AuthRequest(BaseModel):
 
 class AuthResponse(BaseModel):
     txn_id: str
-    decision: Decision
+    decision: Decision = Field(description="What to do with the payment. Always APPROVE in watch mode.")
     score: float | None
     path: DecisionPath
     reasons: list[str]
     model_version: str | None
     latency_ms: float
     replayed: bool = False
+    # Sent in watch mode only, so in enforce mode the response is what it was before modes existed.
+    mode: Mode | None = Field(default=None, description="watch, or absent when the decision is enforced")
+    would_decide: Decision | None = Field(
+        default=None, description="Watch mode only: the real decision, which was recorded but not applied"
+    )

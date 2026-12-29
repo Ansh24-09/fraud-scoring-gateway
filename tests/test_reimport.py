@@ -210,7 +210,9 @@ def test_crash_before_delete_does_not_duplicate_rejects(spill, monkeypatch):
 
 @needs_postgres
 def test_a_table_problem_stops_the_import_instead_of_rejecting_every_row(spill):
-    sql("CREATE TABLE auth_ledger (txn_id TEXT)")
+    write(spill, entry("t0"))
+    assert reimport.main() == 0
+    sql("ALTER TABLE auth_ledger DROP COLUMN card_id")
     write(spill, entry("t1"))
     assert reimport.main() == 1
     assert others(spill) == ["spill.jsonl.claimed"]

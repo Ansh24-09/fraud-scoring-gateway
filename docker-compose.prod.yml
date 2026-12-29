@@ -67,6 +67,8 @@ services:
       API_KEYS: ${API_KEYS:?set API_KEYS in .env, create an entry with python -m gateway.apikey NAME}
       ALLOW_ANONYMOUS: "false"
       ADMIN_TOKEN: ""  # keeps /admin/chaos disabled
+      # Blocks nobody unless .env says GATEWAY_MODE=enforce. See "Watch first" in docs/deploy.md.
+      GATEWAY_MODE: ${GATEWAY_MODE:-watch}
       # The driver takes the password from PGPASSWORD, so it needs no URL encoding.
       POSTGRES_DSN: postgresql://fraud@postgres:5432/fraud
       PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, for example from openssl rand -hex 32}

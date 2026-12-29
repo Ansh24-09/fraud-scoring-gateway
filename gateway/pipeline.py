@@ -7,7 +7,8 @@ request
   -> ONNX model                             budget: MODEL_BUDGET_MS,   breaker
        \\-> on timeout / error / open breaker: rules score
   -> thresholds -> APPROVE / REVIEW / DECLINE
-  -> audit ledger (async, off the hot path)
+  -> audit ledger (async, off the hot path), challenger model if there is one (likewise)
+  -> answer: the decision, or APPROVE in watch mode
 """
 
 from __future__ import annotations
@@ -15,18 +16,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 
 import numpy as np
 from redis.exceptions import RedisError
 
 from . import metrics
 from .breaker import CircuitBreaker, State
+from .challenger import Challenger
 from .config import Settings
 from .features import FEATURE_NAMES, Event, RedisFeatureStore, request_only_row
 from .ledger import Ledger
+from .mode import answer
 from .rules import hard_checks, rule_score
 from .schemas import AuthRequest, Decision, DecisionPath, scoped_id
-from .scorer import ModelOverBudget, ModelTimeout, OnnxScorer
+from .scorer import ModelOverBudget, ModelTimeout, OnnxScorer, live_thresholds
+from .scorer import decide as apply_thresholds
 
 log = logging.getLogger("pipeline")
 
@@ -41,11 +46,19 @@ def breaker_gauge(name: str, st: State) -> None:
 
 
 class Pipeline:
-    def __init__(self, settings: Settings, store: RedisFeatureStore, scorer: OnnxScorer | None, ledger: Ledger):
+    def __init__(
+        self,
+        settings: Settings,
+        store: RedisFeatureStore,
+        scorer: OnnxScorer | None,
+        ledger: Ledger,
+        challenger: Challenger | None = None,
+    ):
         self.s = settings
         self.store = store
         self.scorer = scorer
         self.ledger = ledger
+        self.challenger = challenger
         kw = dict(
             failure_rate=settings.breaker_failure_rate,
             min_calls=settings.breaker_min_calls,
@@ -59,12 +72,8 @@ class Pipeline:
         for b in (self.model_breaker, self.feature_breaker):
             metrics.BREAKER_STATE.labels(b.name).set(0)
 
-        th = (scorer.meta.get("thresholds", {}) if scorer else {}) or {}
-        self.decline_threshold = (
-            settings.decline_threshold if settings.decline_threshold is not None else th.get("decline", 0.80)
-        )
-        self.review_threshold = (
-            settings.review_threshold if settings.review_threshold is not None else th.get("review", 0.35)
+        self.review_threshold, self.decline_threshold = live_thresholds(
+            scorer.meta if scorer else {}, settings.review_threshold, settings.decline_threshold
         )
 
     def _feature_call_done(self, task: asyncio.Task) -> None:
@@ -192,17 +201,12 @@ class Pipeline:
                     score = rs
                     path = DecisionPath.rules_fallback if features_ok else DecisionPath.degraded
                     decline_t, review_t = RULE_DECLINE, RULE_REVIEW
-                if score >= decline_t:
-                    decision = Decision.decline
-                elif score >= review_t:
-                    decision = Decision.review
-                else:
-                    decision = Decision.approve
+                decision = apply_thresholds(score, review_t, decline_t)
                 reasons = hits  # rule hits double as human-readable reason codes
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         metrics.DECISION_LATENCY.observe(latency_ms / 1000.0)
-        metrics.DECISIONS.labels(decision.value, path.value).inc()
+        metrics.DECISIONS.labels(decision.value, path.value, self.s.gateway_mode).inc()
 
         model_version = self.scorer.version if (self.scorer and path == DecisionPath.model) else None
         resp = {
@@ -215,9 +219,12 @@ class Pipeline:
             "latency_ms": round(latency_ms, 3),
             "replayed": False,
         }
+        decision_id = str(uuid.uuid4())
         self.ledger.record(
             {
                 **resp,
+                "decision_id": decision_id,
+                "mode": self.s.gateway_mode,
                 "caller": caller,
                 "card_id": ev.card_id,
                 "merchant_id": ev.merchant_id,
@@ -228,4 +235,6 @@ class Pipeline:
                 else {n: (None if np.isnan(v) else float(v)) for n, v in zip(FEATURE_NAMES, row, strict=False)},
             }
         )
-        return resp
+        if self.challenger and path in (DecisionPath.model, DecisionPath.rules_fallback):
+            self.challenger.offer(decision_id, row, decision.value, path == DecisionPath.model)
+        return answer(resp, self.s.gateway_mode)

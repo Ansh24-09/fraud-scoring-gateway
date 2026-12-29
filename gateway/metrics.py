@@ -6,7 +6,7 @@ With several uvicorn workers, set PROMETHEUS_MULTIPROC_DIR to an empty directory
 
 from prometheus_client import Counter, Gauge, Histogram
 
-from .schemas import Decision, DecisionPath
+from .schemas import Decision, DecisionPath, Mode
 
 # Fine-grained buckets: the interesting range for this service is 0.5 to 20 ms.
 LAT_BUCKETS = (0.0005, 0.001, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.05, 0.1, 0.5)
@@ -15,7 +15,12 @@ DECISION_LATENCY = Histogram(
     "fraud_decision_seconds", "End-to-end decision latency inside the service", buckets=LAT_BUCKETS
 )
 STAGE_LATENCY = Histogram("fraud_stage_seconds", "Latency of one pipeline stage", ["stage"], buckets=LAT_BUCKETS)
-DECISIONS = Counter("fraud_decisions_total", "Decisions by outcome and path", ["decision", "path"])
+DECISIONS = Counter(
+    "fraud_decisions_total",
+    "Real decisions by outcome and path. In watch mode they were recorded, but the caller got APPROVE",
+    ["decision", "path", "mode"],
+)
+GATEWAY_MODE = Gauge("fraud_gateway_mode", "1 for the mode in use", ["mode"], multiprocess_mode="livemax")
 FALLBACKS = Counter("fraud_fallbacks_total", "Times the model was bypassed", ["reason"])
 BREAKER_STATE = Gauge("fraud_breaker_state", "0 closed, 1 half-open, 2 open", ["breaker"], multiprocess_mode="livemax")
 IDEMPOTENT_REPLAYS = Counter("fraud_idempotent_replays_total", "Retries answered from the idempotency store")
@@ -30,7 +35,7 @@ BODY_REFUSED = Counter("fraud_body_refused_total", "Requests refused for a body 
 CARD_NUMBERS_REFUSED = Counter(
     "fraud_card_numbers_refused_total", "IDs refused because they look like a real card number", ["caller", "field"]
 )
-LEDGER_WRITTEN = Counter("fraud_ledger_rows_total", "Rows written to the audit ledger")
+LEDGER_WRITTEN = Counter("fraud_ledger_rows_total", "Rows added to the audit ledger, not counting repeats")
 LEDGER_SPILLED = Counter("fraud_ledger_spilled_total", "Rows spilled to disk instead of Postgres")
 LEDGER_DROPPED = Counter("fraud_ledger_dropped_total", "Rows lost because the spill file could not be written")
 
@@ -38,7 +43,8 @@ LEDGER_DROPPED = Counter("fraud_ledger_dropped_total", "Rows lost because the sp
 # with it, so without this a rare failure would never show up in rate().
 for _d in Decision:
     for _p in DecisionPath:
-        DECISIONS.labels(_d.value, _p.value)
+        for _m in Mode:
+            DECISIONS.labels(_d.value, _p.value, _m.value)
 for _r in (
     "feature_breaker_open",
     "feature_timeout",
@@ -54,3 +60,21 @@ for _r in ("breaker_open", "timeout", "error", "not_stored"):
     IDEMPOTENCY_SKIPPED.labels(_r)
 for _r in ("too_large", "too_slow"):
     BODY_REFUSED.labels(_r)
+
+# Challenger model (gateway/challenger.py)
+CHALLENGER_UP = Gauge(
+    "fraud_challenger_up", "1 if the configured challenger model is loaded", ["file"], multiprocess_mode="livemin"
+)
+CHALLENGER_SCORED = Counter("fraud_challenger_scored_total", "Transactions scored by the challenger model")
+CHALLENGER_STORED = Counter("fraud_challenger_stored_total", "Challenger scores written to Postgres")
+CHALLENGER_DROPPED = Counter(
+    "fraud_challenger_dropped_total", "Transactions without a stored challenger score", ["reason"]
+)
+CHALLENGER_COMPARISONS = Counter(
+    "fraud_challenger_comparisons_total", "Decisions of the live and the challenger model", ["live", "challenger"]
+)
+for _r in ("queue_full", "error", "not_stored", "shutdown"):
+    CHALLENGER_DROPPED.labels(_r)
+for _d in Decision:
+    for _c in Decision:
+        CHALLENGER_COMPARISONS.labels(_d.value, _c.value)

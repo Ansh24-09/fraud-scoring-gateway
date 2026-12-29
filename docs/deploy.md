@@ -152,7 +152,7 @@ Each caller needs its own API key. This creates one for a caller named `checkout
 
 ```bash
 docker build -t gateway-tools .
-docker run --rm gateway-tools env -u PROMETHEUS_MULTIPROC_DIR python -m gateway.apikey checkout
+docker run --rm gateway-tools python -m gateway.apikey checkout
 ```
 
 It prints two things:
@@ -181,6 +181,7 @@ What the lines mean:
 | `COMPOSE_FILE` | Makes every `docker compose` command use the production files. Without it you would start the demo setup. |
 | `DOMAIN` | Your domain, in lowercase, without `https://` |
 | `API_KEYS` | The callers that may use the gateway, separated by commas |
+| `GATEWAY_MODE` | Not in the file at first. Without it the gateway only watches. See [Watch first](#watch-first). |
 | `POSTGRES_PASSWORD` | The database password. `openssl` made a random one. |
 | `GF_SECURITY_ADMIN_PASSWORD` | The password of the Grafana user `admin` |
 
@@ -260,6 +261,46 @@ What callers can get back:
 | 503 | The gateway is busy. Wait as long as `Retry-After` says and send it again. |
 
 Callers should send a payment again with the same `txn_id`. The gateway then doesn't count it twice.
+
+## Watch first
+
+The gateway starts in **watch mode**. It answers `APPROVE` to every payment and records what it would have decided. It doesn't stop anyone. Its model was trained on made-up payments, so nobody knows yet how well it works on yours.
+
+**Tell whoever connects the payment system:**
+
+- Only a `200` contains a decision. After anything else (`401`, `4xx`, `5xx`), and after no answer within 1 second, **let the payment go on as normal**. Otherwise a problem here would stop your sales.
+- Don't act on `would_decide`. It is for your reports.
+- Send a token as `card_id`, never a real card number. The gateway refuses what looks like one. If your tokens are only digits, some may be refused by mistake. Ask for help with `CARD_NUMBER_FIELDS` before you start.
+
+**Every week or so, record what the payments turned out to be.** Make a file `outcomes.csv`. The times are when you learned it:
+
+```
+caller,txn_id,outcome,source,time
+checkout,order-1001,legitimate,support,2027-01-20T10:00:00Z
+checkout,order-1002,chargeback,bank,2027-02-03T09:30:00Z
+```
+
+`outcome` is `fraud`, `legitimate` or `chargeback`. Load the file, then see the results:
+
+```bash
+docker compose cp outcomes.csv gateway:/var/lib/gateway/outcomes.csv
+docker compose exec gateway python -m gateway.outcomes /var/lib/gateway/outcomes.csv
+docker compose exec gateway rm /var/lib/gateway/outcomes.csv
+docker compose exec gateway python -m gateway.evaluate     # how much fraud it finds, and how many good customers it flags
+docker compose exec gateway python -m gateway.drift        # how different your payments are from the training data
+```
+
+Chargebacks can take months, so early numbers look better than they are. The report warns about that and about small numbers.
+
+**Before you let it block payments,** all of this must be true:
+
+1. The model was trained again on your own payments.
+2. `gateway.evaluate` shows good results over several months, with at least a few hundred confirmed frauds.
+3. You decided how many good customers you accept to lose.
+4. You decided what happens when Redis is down. The simple rules that take over then can approve a risky payment of 9,999.
+5. Your payment provider agreed, and you know which security rules (PCI DSS) apply to you.
+
+Then set `GATEWAY_MODE=enforce` in `.env` and run `docker compose up -d --wait`. To go back, remove the line and run the command again.
 
 ## 10. See the dashboards
 

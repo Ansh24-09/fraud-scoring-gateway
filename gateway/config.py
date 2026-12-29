@@ -7,6 +7,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .schemas import Mode
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -82,6 +84,14 @@ class Settings:
     postgres_dsn: str | None = field(default_factory=lambda: os.getenv("POSTGRES_DSN") or None)
     model_path: Path = field(default_factory=lambda: Path(os.getenv("MODEL_PATH", ROOT / "models" / "fraud_lgbm.onnx")))
 
+    # "enforce": callers get the real decision. "watch": they always get APPROVE, and the real decision is
+    # only recorded (see gateway/mode.py).
+    gateway_mode: str = field(default_factory=lambda: os.getenv("GATEWAY_MODE", Mode.enforce.value))
+    # A second model, scored off the hot path for comparison only (see gateway/challenger.py).
+    challenger_model_path: Path | None = field(
+        default_factory=lambda: Path(p) if (p := os.getenv("CHALLENGER_MODEL_PATH")) else None
+    )
+
     # Who may call /v1/authorize: "name:sha256hex,..." (see gateway/auth.py, which checks it at startup).
     api_keys: str | None = field(default_factory=lambda: os.getenv("API_KEYS") or None, repr=False)
     # Turns authentication off. For local development and benchmarks only.
@@ -148,6 +158,8 @@ class Settings:
     admin_token: str | None = field(default_factory=lambda: os.getenv("ADMIN_TOKEN") or None)
 
     def __post_init__(self) -> None:
+        if self.gateway_mode not in list(Mode):
+            raise ValueError("GATEWAY_MODE must be enforce or watch")
         age = self.max_event_age_s
         if age is not None and not (math.isfinite(age) and age >= 0):
             raise ValueError("MAX_EVENT_AGE_S must be zero or more seconds, or off")
