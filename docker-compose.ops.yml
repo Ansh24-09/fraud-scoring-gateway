@@ -1,0 +1,146 @@
+# Persistence, backups and alerts. Use it last, on top of the others:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ops.yml up -d
+# It also works without docker-compose.prod.yml. Read docs/operations.md first.
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "5"}
+
+x-pg-client: &pg-client
+  logging: *logging
+  image: ${BACKUP_IMAGE:-postgres:16-alpine}
+  init: true  # so that `docker stop` ends the shell at once
+  restart: unless-stopped
+  depends_on:
+    postgres: {condition: service_healthy}
+  # Starts as root to take ownership of its volumes, then runs as postgres (see common.sh).
+  cap_drop: [ALL]
+  cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]
+  security_opt: ["no-new-privileges:true"]
+
+x-pg-env: &pg-env
+  PGHOST: postgres
+  PGUSER: fraud
+  PGDATABASE: fraud
+  PGPASSWORD: ${POSTGRES_PASSWORD:-fraud}  # the same default as docker-compose.yml
+
+# Why these AOF settings: docs/operations.md, "What survives a restart". This replaces the whole
+# command, so an option added to it in docker-compose.yml or docker-compose.prod.yml belongs here too.
+# Redis answers a ping while it still loads its data, so the check looks for the actual PONG.
+x-redis: &redis
+  restart: unless-stopped
+  healthcheck: {test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"], interval: 2s, retries: 60}
+
+services:
+  postgres:
+    restart: unless-stopped
+    stop_grace_period: 1m
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
+    volumes: ["pg-data:/var/lib/postgresql/data"]
+
+  redis:
+    <<: *redis
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec",
+              "--maxmemory", "${REDIS_MAXMEMORY:-512mb}", "--maxmemory-policy", "noeviction"]
+    # Room for a fork that copies every page during an AOF rewrite: 2 x maxmemory + 256 MB.
+    mem_limit: ${REDIS_MEM_LIMIT:-1280m}
+    volumes: ["redis-data:/data"]
+
+  redis-idempotency:
+    <<: *redis
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec",
+              "--maxmemory", "${IDEMPOTENCY_REDIS_MAXMEMORY:-512mb}", "--maxmemory-policy", "noeviction"]
+    mem_limit: ${IDEMPOTENCY_REDIS_MEM_LIMIT:-1280m}
+    volumes: ["redis-idempotency-data:/data"]
+
+  prometheus:
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus.ops.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus-data:/prometheus
+
+  backup:
+    <<: *pg-client
+    command: ["sh", "/ops/backup.sh", "loop"]
+    environment: *pg-env
+    env_file: [{path: deploy/backup/backup.env, required: false}]
+    mem_limit: 512m
+    healthcheck: {test: ["CMD", "sh", "/ops/backup.sh", "status"], interval: 5m, start_period: 10m, timeout: 60s}
+    volumes:
+      - ./deploy/backup:/ops:ro
+      - ./deploy/backup/secrets:/secrets:ro
+      - ${BACKUP_DIR:-backups}:/backups  # a volume, or a directory of its own such as /srv/fraud-backups
+      - ops-textfile:/textfile
+
+  probe:
+    <<: *pg-client
+    command: ["sh", "/ops/probe.sh"]
+    environment:
+      <<: *pg-env
+      TRAFFIC_EXPECTED_UTC: ${TRAFFIC_EXPECTED_UTC:-always}  # always, never, or UTC hours such as 6-22
+    mem_limit: 64m
+    volumes:
+      - ./deploy/backup/common.sh:/ops/common.sh:ro
+      - ./deploy/backup/probe.sh:/ops/probe.sh:ro
+      - ops-textfile:/textfile
+      # nocopy: an empty volume takes its owner from the first container that uses it. That must be the
+      # gateway, or it couldn't write its spill file.
+      - {type: volume, source: ledger-spill, target: /spill, read_only: true, volume: {nocopy: true}}
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    restart: unless-stopped
+    logging: *logging
+    entrypoint: ["/bin/sh", "/alertmanager.sh"]
+    command: []
+    env_file: [{path: deploy/alerts/alerts.env, required: false}]
+    read_only: true
+    tmpfs: ["/tmp:mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    volumes:
+      - ./deploy/alerts/alertmanager.sh:/alertmanager.sh:ro
+      - alertmanager-data:/alertmanager
+    ports: ["127.0.0.1:9093:9093"]  # the page with the active alerts; reach it through an SSH tunnel
+
+  # Sees only these two directories, not the host's disk: free space is that of the disk they are on.
+  node-exporter:
+    image: prom/node-exporter:v1.13.1
+    restart: unless-stopped
+    logging: *logging
+    command:
+      - --collector.disable-defaults
+      - --collector.filesystem
+      - --collector.filesystem.mount-points-include=^/disk/
+      - --collector.textfile
+      - --collector.textfile.directory=/disk/docker
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+    volumes:
+      - ops-textfile:/disk/docker:ro
+      - ${BACKUP_DIR:-backups}:/disk/backups:ro
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.100.0
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      REDIS_ADDR: ""  # only the servers Prometheus asks for
+      REDIS_EXPORTER_CONFIG_COMMAND: "-"  # INFO is enough
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 64m
+
+volumes:
+  pg-data:
+  redis-data:
+  redis-idempotency-data:
+  prometheus-data:
+  backups:
+  ops-textfile:
+  alertmanager-data:
