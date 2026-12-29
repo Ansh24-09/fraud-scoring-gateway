@@ -94,7 +94,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         app.state.idem = IdempotencyGate(
             IdempotencyStore(idem_r, ttl_s=s.idempotency_ttl_s), breaker, s.idempotency_budget_ms
         )
-        store = RedisFeatureStore(r, trim_slack_s=s.max_clock_skew_s)
+        store = RedisFeatureStore(r, trim_slack_s=s.max_clock_skew_s, live=s.max_event_age_s is not None)
         app.state.pipeline = Pipeline(s, store, scorer, ledger)
         await warm_up(r, idem_r, store)
         yield

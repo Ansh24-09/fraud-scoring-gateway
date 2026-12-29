@@ -167,7 +167,9 @@ class Pipeline:
             country=req.country.upper(),
             card_country=req.card_country.upper(),
             channel=req.channel.value,
-            ts=req.ts,
+            # The caller's clock would let it hide: each transaction dated just before the last one sees
+            # no history. So it only counts when old data is replayed, which needs MAX_EVENT_AGE_S=off.
+            ts=req.ts if self.s.max_event_age_s is None else time.time(),
         )
         score: float | None = None
         row: np.ndarray | None = None
@@ -220,7 +222,7 @@ class Pipeline:
                 "card_id": ev.card_id,
                 "merchant_id": ev.merchant_id,
                 "amount": ev.amount,
-                "ts": ev.ts,
+                "ts": req.ts,
                 "features": None
                 if row is None
                 else {n: (None if np.isnan(v) else float(v)) for n, v in zip(FEATURE_NAMES, row, strict=False)},

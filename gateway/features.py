@@ -23,6 +23,7 @@ import numpy as np
 MINUTE = 60.0
 HOUR = 3_600.0
 DAY = 86_400.0
+CARD_HISTORY = 1000  # transactions remembered per card; each call reads them all
 NO_HISTORY_GAP = DAY  # value of secs_since_last when the card has no recent history
 
 FEATURE_NAMES: list[str] = [
@@ -92,7 +93,7 @@ def assemble(ev: Event, agg: Aggregates) -> np.ndarray:
         agg.card_sum_24h,
         ev.amount / avg24 if avg24 > 0 else -1.0,
         agg.card_distinct_merch_1h,
-        min(gap, NO_HISTORY_GAP),
+        max(0.0, min(gap, NO_HISTORY_GAP)),
         agg.merch_cnt_1h,
         1.0 if agg.is_new_merchant else 0.0,
     )
@@ -112,7 +113,8 @@ class ReferenceFeatureState:
 
     Window rule: a past event at time t counts toward a window of width W for an
     event at time T when T - W < t <= T. Events must arrive in time order, each once:
-    only the Lua script handles retries, by leaving the transaction's own entry out.
+    only the Lua script handles retries, by leaving the transaction's own entry out, and only it
+    forgets all but the newest CARD_HISTORY transactions of a card, which training data never reaches.
     """
 
     def __init__(self) -> None:
@@ -157,18 +159,22 @@ class ReferenceFeatureState:
 
 
 # KEYS: card zset, merchant zset, hash of merchant -> txn_id that first used it on this card
-# ARGV: ts, lo24, lo1h, lo1m, card member, merchant id, txn id, card trim bound, merchant trim bound
+# ARGV: ts, lo24, lo1h, lo1m, card member, merchant id, txn id, card trim bound, merchant trim bound,
+#       newest ts that counts, CARD_HISTORY
+# The shebang makes Redis check maxmemory before the script runs. Without it the first command decides,
+# and ZREMRANGEBYSCORE is allowed when full, so the script would grow Redis past any limit.
 # A transaction scored again (a retry after a failure) must see the features it saw the first
 # time, so its own entries are left out. Trimming lags the windows by the allowed clock skew;
 # otherwise one fast clock would delete history that other events still need.
 # Lua numbers are truncated to integers when returned to Redis, so sums go back as strings.
-VELOCITY_LUA = """
+VELOCITY_LUA = """#!lua
 local card_z, merch_z, first = KEYS[1], KEYS[2], KEYS[3]
 local ts, lo24, lo1h, lo1m = tonumber(ARGV[1]), ARGV[2], tonumber(ARGV[3]), tonumber(ARGV[4])
-local member, merchant, txn = ARGV[5], ARGV[6], ARGV[7]
+local member, merchant, txn, newest = ARGV[5], ARGV[6], ARGV[7], ARGV[10]
 
 redis.call('ZREMRANGEBYSCORE', card_z, '-inf', ARGV[8])
-local items = redis.call('ZRANGEBYSCORE', card_z, '(' .. lo24, ARGV[1], 'WITHSCORES')
+redis.call('ZREMRANGEBYRANK', card_z, 0, -1 - tonumber(ARGV[11]))
+local items = redis.call('ZRANGEBYSCORE', card_z, '(' .. lo24, newest, 'WITHSCORES')
 local c1m, c1h, c24 = 0, 0, 0
 local s1h, s24 = 0.0, 0.0
 local last = nil
@@ -191,10 +197,10 @@ for i = 1, #items, 2 do
 end
 
 redis.call('ZREMRANGEBYSCORE', merch_z, '-inf', ARGV[9])
-local mcnt = redis.call('ZCOUNT', merch_z, '(' .. ARGV[3], ARGV[1])
+local mcnt = redis.call('ZCOUNT', merch_z, '(' .. ARGV[3], newest)
 local own = redis.call('ZSCORE', merch_z, txn)
 own = own and tonumber(own)
-if own and own > lo1h and own <= ts then mcnt = mcnt - 1 end
+if own and own > lo1h and (newest == '+inf' or own <= ts) then mcnt = mcnt - 1 end
 local is_new = redis.call('HSETNX', first, merchant, txn)
 if is_new == 0 and redis.call('HGET', first, merchant) == txn then is_new = 1 end
 
@@ -216,9 +222,15 @@ def _fmt(x: float) -> str:
 
 
 class RedisFeatureStore:
-    """Online feature store. One EVALSHA per authorization."""
+    """Online feature store. One EVALSHA per authorization.
 
-    def __init__(self, redis_client, trim_slack_s: float = 300.0) -> None:
+    ``live`` is for events stamped with this server's clock. Everything already stored has then
+    happened, so it all counts, even if two workers reach Redis in the other order than they read
+    the clock. Without it, an event later than this one doesn't count, as in training.
+    """
+
+    def __init__(self, redis_client, trim_slack_s: float = 300.0, live: bool = False) -> None:
+        self._live = live
         self._r = redis_client
         self._slack = trim_slack_s
         self._script = redis_client.register_script(VELOCITY_LUA)
@@ -245,6 +257,8 @@ class RedisFeatureStore:
                 ev.txn_id,
                 _fmt(ev.ts - DAY - self._slack),
                 _fmt(ev.ts - HOUR - self._slack),
+                "+inf" if self._live else _fmt(ev.ts),
+                CARD_HISTORY,
             ],
         )
         last = float(res[6])
