@@ -34,6 +34,8 @@ def _client(redis_url, mode):
         breaker_cooldown_s=60,
         postgres_dsn=None,
         model_execution=mode,
+        allow_anonymous=True,
+        max_event_age_s=None,
     )
     return TestClient(build_app(s))
 
@@ -138,7 +140,7 @@ def test_ledger_records_every_decision(client):
 
 
 def test_feature_store_down_degrades_to_request_only_rules():
-    s = Settings(redis_url="redis://localhost:6390/0", feature_budget_ms=5, postgres_dsn=None)
+    s = Settings(redis_url="redis://localhost:6390/0", feature_budget_ms=5, postgres_dsn=None, allow_anonymous=True)
     app = build_app(s)
     with TestClient(app) as c:
         # Idempotency also needs Redis, so call the pipeline directly to isolate the feature path.
@@ -157,7 +159,7 @@ def test_postgres_ledger(redis_url):
     import asyncpg
 
     dsn = os.environ["TEST_POSTGRES_DSN"]
-    s = Settings(redis_url=redis_url, postgres_dsn=dsn)
+    s = Settings(redis_url=redis_url, postgres_dsn=dsn, allow_anonymous=True, max_event_age_s=None)
     with TestClient(build_app(s)) as c:
         c.post("/v1/authorize", json=txn("pg1"))
         c.post("/v1/authorize", json=txn("pg1"))  # replay must not create a second row

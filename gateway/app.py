@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import time
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
@@ -17,6 +18,7 @@ from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
 from . import metrics
+from .auth import AuthenticatedRoute, Authenticator
 from .breaker import CircuitBreaker
 from .config import Settings, load_settings
 from .features import RedisFeatureStore
@@ -57,6 +59,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # First, so that a gateway with bad authentication settings stops before it opens anything.
+        app.state.auth = Authenticator(s.api_keys, s.allow_anonymous)
         r = aioredis.from_url(s.redis_url, decode_responses=True, max_connections=256)
         idem_r = r
         if s.idempotency_redis_url:
@@ -107,15 +111,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         errors = [{"type": e["type"], "loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]
         return JSONResponse({"detail": errors}, status_code=422)
 
-    @app.post("/v1/authorize", response_model=AuthResponse)
+    protected = APIRouter(route_class=AuthenticatedRoute)
+
+    @protected.post("/v1/authorize", response_model=AuthResponse)
     async def authorize(
         req: AuthRequest, request: Request, idempotency_key: str | None = Header(default=None, max_length=255)
     ):
         now = time.time()
         if req.ts > now + s.max_clock_skew_s:
             raise HTTPException(422, "ts is in the future")
-        if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
-            raise HTTPException(422, "ts is too old")
         idem: IdempotencyGate = request.app.state.idem
         fp = IdempotencyStore.fingerprint(req.model_dump(mode="json"))
         try:
@@ -127,6 +131,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         if prior is not None:
             metrics.IDEMPOTENT_REPLAYS.inc()
             return {**prior, "replayed": True}
+        # After the replay lookup, so that a late retry still gets its original decision.
+        if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
+            if owned:
+                await idem.release(req.txn_id)
+            raise HTTPException(422, "ts is too old")
         try:
             resp = await request.app.state.pipeline.decide(req)
         except BaseException:
@@ -136,6 +145,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         if owned:
             await idem.complete(req.txn_id, fp, resp)
         return resp
+
+    app.include_router(protected)
 
     @app.get("/healthz")
     async def healthz(request: Request):
@@ -159,7 +170,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/admin/chaos")
     async def chaos(body: Chaos, request: Request, x_admin_token: str | None = Header(default=None)):
         """Inject model latency to demonstrate the timeout budget and the breaker."""
-        if not s.admin_token or x_admin_token != s.admin_token:
+        # Headers are decoded as Latin-1, so this gives back the bytes that were sent.
+        sent = (x_admin_token or "").encode("latin-1")
+        if not s.admin_token or not hmac.compare_digest(sent, s.admin_token.encode()):
             raise HTTPException(403, "admin token required")
         scorer = request.app.state.pipeline.scorer
         if scorer is None:

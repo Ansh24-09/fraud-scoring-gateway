@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,25 @@ def _env_opt_float(name: str) -> float | None:
     return float(raw) if raw else None
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    if raw not in ("true", "false", "1", "0"):
+        raise ValueError(f"{name} must be true, false, 1 or 0")
+    return raw in ("true", "1")
+
+
+def _env_max_event_age() -> float | None:
+    raw = os.getenv("MAX_EVENT_AGE_S") or "300"  # empty means the default; only "off" removes the limit
+    if raw == "off":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError("MAX_EVENT_AGE_S must be a number of seconds, or off") from None
+
+
 def _env_set(name: str, default: str = "") -> frozenset[str]:
     raw = os.getenv(name, default)
     return frozenset(x.strip() for x in raw.split(",") if x.strip())
@@ -34,6 +54,11 @@ class Settings:
     idempotency_redis_url: str | None = field(default_factory=lambda: os.getenv("IDEMPOTENCY_REDIS_URL") or None)
     postgres_dsn: str | None = field(default_factory=lambda: os.getenv("POSTGRES_DSN") or None)
     model_path: Path = field(default_factory=lambda: Path(os.getenv("MODEL_PATH", ROOT / "models" / "fraud_lgbm.onnx")))
+
+    # Who may call /v1/authorize: "name:sha256hex,..." (see gateway/auth.py, which checks it at startup).
+    api_keys: str | None = field(default_factory=lambda: os.getenv("API_KEYS") or None, repr=False)
+    # Turns authentication off. For local development and benchmarks only.
+    allow_anonymous: bool = field(default_factory=lambda: _env_bool("ALLOW_ANONYMOUS", False))
 
     # Latency budgets (milliseconds). The whole decision must fit inside total_budget_ms.
     feature_budget_ms: float = field(default_factory=lambda: _env_float("FEATURE_BUDGET_MS", 4.0))
@@ -56,10 +81,10 @@ class Settings:
     blocked_merchants: frozenset[str] = field(default_factory=lambda: _env_set("BLOCKED_MERCHANTS"))
 
     # Event time drives the velocity windows, so a wrong clock corrupts them. Events further
-    # ahead of the server than the skew are refused. The age limit is off by default because
-    # the load test replays old data; set it in production, or back-dated events dodge velocity.
+    # ahead of the server than the skew are refused, and so are events older than the age limit, because
+    # back-dated events dodge velocity. None means no limit, for replaying old data.
     max_clock_skew_s: float = field(default_factory=lambda: _env_float("MAX_CLOCK_SKEW_S", 300.0))
-    max_event_age_s: float | None = field(default_factory=lambda: _env_opt_float("MAX_EVENT_AGE_S"))
+    max_event_age_s: float | None = field(default_factory=_env_max_event_age)
 
     # Circuit breakers for the model and the feature store (failure-rate based).
     breaker_failure_rate: float = field(default_factory=lambda: _env_float("BREAKER_FAILURE_RATE", 0.5))
@@ -81,6 +106,11 @@ class Settings:
     chaos_delay_ms: float = field(default_factory=lambda: _env_float("CHAOS_DELAY_MS", 0.0))
     chaos_probability: float = field(default_factory=lambda: _env_float("CHAOS_PROBABILITY", 0.0))
     admin_token: str | None = field(default_factory=lambda: os.getenv("ADMIN_TOKEN") or None)
+
+    def __post_init__(self) -> None:
+        age = self.max_event_age_s
+        if age is not None and not (math.isfinite(age) and age >= 0):
+            raise ValueError("MAX_EVENT_AGE_S must be zero or more seconds, or off")
 
 
 def load_settings() -> Settings:

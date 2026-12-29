@@ -7,6 +7,8 @@ which avoids coordinated omission: if the server stalls, the queueing delay
 shows up in the percentiles instead of being hidden.
 
     python -m bench.loadtest --rps 1500 --seconds 60 --procs 2
+
+If the gateway needs an API key, put it in the API_KEY environment variable.
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ import asyncio
 import csv
 import json
 import multiprocessing as mp
+import os
+import sys
 import time
 import uuid
 from collections import Counter
@@ -23,6 +27,28 @@ from pathlib import Path
 
 import aiohttp
 import numpy as np
+
+
+class Refused(Exception):
+    """The gateway refuses the whole run (key or timestamps), so its numbers would mean nothing."""
+
+
+async def check_refused(resp: aiohttp.ClientResponse) -> None:
+    if resp.status == 401:
+        problem = "the API_KEY sent is wrong or no longer listed" if _api_key() else "API_KEY is not set"
+        raise Refused(
+            f"the gateway answered 401 ({problem}). Set API_KEY to a key whose entry is in the gateway's API_KEYS."
+        )
+    if resp.status == 422 and "too old" in (await resp.text()).lower():
+        raise Refused(
+            "the gateway refuses the dataset's old timestamps. Restart it with MAX_EVENT_AGE_S=off "
+            "(bench/serve.sh does this by default)."
+        )
+
+
+def _api_key() -> str:
+    # From the environment, not a flag: command lines are visible in the process list.
+    return os.getenv("API_KEY", "").strip()
 
 
 def load_rows(path: Path, n: int, offset: int) -> list[dict]:
@@ -43,8 +69,10 @@ async def _run(url: str, rows: list[dict], rps: float, start_at: float, run_id: 
     paths: Counter = Counter()
     decisions: Counter = Counter()
     errors = 0
+    key = _api_key()
+    headers = {"X-API-Key": key} if key else None
     conn = aiohttp.TCPConnector(limit=512)
-    async with aiohttp.ClientSession(connector=conn, json_serialize=json.dumps) as sess:
+    async with aiohttp.ClientSession(connector=conn, json_serialize=json.dumps, headers=headers) as sess:
 
         async def one(i: int, r: dict) -> None:
             nonlocal errors
@@ -65,10 +93,14 @@ async def _run(url: str, rows: list[dict], rps: float, start_at: float, run_id: 
             }
             try:
                 async with sess.post(url, json=body) as resp:
+                    if resp.status != 200:
+                        await check_refused(resp)
                     data = await resp.json()
                     if resp.status != 200:
                         errors += 1
                         return
+            except Refused:
+                raise
             except Exception:
                 errors += 1
                 return
@@ -91,7 +123,10 @@ def _worker(args) -> dict:
         pass
     # Convert the shared wall-clock start into this process's perf_counter timeline.
     start_at = time.perf_counter() + (start_wall - time.time())
-    return asyncio.run(_run(url, rows, rps, start_at, run_id))
+    try:
+        return asyncio.run(_run(url, rows, rps, start_at, run_id))
+    except Refused as e:
+        return {"refused": str(e)}
 
 
 def main() -> None:
@@ -119,6 +154,9 @@ def main() -> None:
             _worker,
             [(a.url, s, a.rps * len(s) / len(rows), start_wall, run_id) for s in shards],
         )
+    refused = next((p["refused"] for p in parts if "refused" in p), None)
+    if refused:
+        sys.exit(f"Load test stopped, no results saved: {refused}")
     lat = np.array([x for p in parts for x in p["lat"]])
     srv = np.array([x for p in parts for x in p["server"]])
     paths: Counter = Counter()
