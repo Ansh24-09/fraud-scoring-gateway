@@ -89,7 +89,7 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 
 **Thresholds come from validation, not guesses.** REVIEW (step-up authentication such as 3-D Secure) is set at a 1% false-positive rate and DECLINE at 0.1%, both on a validation window. They are stored in `models/fraud_lgbm.json` next to the model. The gateway refuses to load a model whose feature list differs from the code's.
 
-**Overload is refused, not queued.** Past its capacity a worker would queue, and every request would wait for seconds. Each worker makes at most `MAX_CONCURRENT_REQUESTS` decisions at a time and answers the rest with a 503 and `Retry-After: 1`, before reading the body. No decision is made or stored for a refused request, so callers must retry it or apply their own default. The caller's key is checked first, and a slot is taken only once the body has arrived, so slow uploads can't block other callers. `fraud_shed_total` counts refusals. A higher limit rides out longer bursts but makes everyone wait longer in an overload, which also pushes feature calls past their budget.
+**Overload is refused, not queued.** Past its capacity a worker would queue, and every request would wait for seconds. Each worker makes at most `MAX_CONCURRENT_REQUESTS` decisions at a time and answers the rest with a 503 and `Retry-After: 1`, before reading the body. No decision is made or stored for a refused request, so callers must retry it or apply their own default. The caller's key is checked first, and a slot is taken only once the body has arrived, so slow uploads can't block other callers. `fraud_shed_total` counts refusals. A higher limit rides out longer bursts but makes everyone wait longer in an overload, which also pushes feature calls past their budget. The default of 16 comes from load tests on 4-vCPU GitHub Linux runners: past capacity it answered more requests than 32 did, and faster, and below capacity it refused about as few. Test it again on your own hardware.
 
 **The ledger is off the hot path.** Decisions are queued in memory and written to Postgres in batches with `ON CONFLICT DO NOTHING`. If the queue fills, Postgres fails or hangs, or shutdown runs out of time, rows spill to a JSONL file instead of being lost. `python -m gateway.reimport` loads that file back into Postgres (see [Re-importing spilled rows](#re-importing-spilled-rows)); nothing runs it automatically. If the file can't be written either, `fraud_ledger_dropped_total` counts the lost rows. In production this would be an outbox table or a Kafka topic.
 
@@ -227,7 +227,7 @@ The first start adds a `caller` column to `auth_ledger` and rebuilds its unique 
 | `IDEMPOTENCY_BUDGET_MS` | 20 | Budget for each idempotency call |
 | `MAX_CLOCK_SKEW_S` | 300 | How far ahead of the server `ts` may be |
 | `MAX_EVENT_AGE_S` | 300 | How old `ts` may be; `off` removes the limit, for replaying old data |
-| `MAX_CONCURRENT_REQUESTS` | 32 | Decisions one worker makes at a time; further requests get a 503 |
+| `MAX_CONCURRENT_REQUESTS` | 16 | Decisions one worker makes at a time; further requests get a 503 |
 | `MODEL_EXECUTION` | `inline` | `inline` or `thread` (hard timeout) |
 | `DECLINE_THRESHOLD` / `REVIEW_THRESHOLD` | from model metadata | Override the trained operating points |
 | `HARD_AMOUNT_LIMIT`, `HARD_VELOCITY_1M` | 10000, 10 | Deterministic caps |
