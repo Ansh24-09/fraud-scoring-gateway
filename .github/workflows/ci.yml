@@ -36,3 +36,12 @@ jobs:
       - run: pytest -q
         env:
           TEST_POSTGRES_DSN: postgresql://fraud:fraud@localhost:5432/fraud
+
+  # Builds the image and starts the whole production setup, which the tests above don't.
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: python3 deploy/caddy/verify.py
