@@ -1,0 +1,118 @@
+# The only way in from the internet: POST /v1/authorize over HTTPS. Everything else is a 404.
+# DOMAIN comes from .env, through docker-compose.prod.yml.
+{
+	# No admin API: a change here needs `docker compose restart caddy`.
+	admin off
+	persist_config off
+	skip_install_trust
+
+	# Every log line goes through this filter, error logs included: Caddy would otherwise write the
+	# X-API-Key header out. Caddy never logs bodies. The query is cut in case someone puts a key there.
+	log {
+		output stderr
+		format filter {
+			request>headers delete
+			resp_headers delete
+			request>uri regexp \?.* ?REDACTED
+			wrap json
+		}
+	}
+
+	servers {
+		# No HTTP/3: read_body does not limit slow uploads there, and the callers are servers.
+		protocols h1 h2
+		max_header_size 8KB
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 30s
+			idle 1m
+		}
+	}
+}
+
+(not_found) {
+	header -Server
+	respond 404
+}
+
+https://{$DOMAIN} {
+	log
+
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+		-Via
+	}
+
+	# Compares the request target as it was sent, byte for byte. The `path` matcher ignores case,
+	# decodes %2F and resolves `//` and `..`, so it would let through paths that the gateway reads differently.
+	@authorize {
+		method POST
+		vars {http.request.uri} /v1/authorize
+	}
+
+	handle @authorize {
+		# A valid body is under 1 KB. Larger ones get a 413.
+		request_body {
+			max_size 4KB
+		}
+
+		# Drop what the client claims about its address. reverse_proxy then sets
+		# X-Forwarded-For, -Proto and -Host itself.
+		request_header -X-Forwarded-*
+		request_header -X-Real-*
+		request_header -X-Original-*
+		request_header -Forwarded
+		request_header -True-Client-IP
+		request_header -CF-Connecting-IP
+		request_header -X-Client-IP
+		request_header -X-Rewrite-URL
+
+		reverse_proxy gateway:8000 {
+			# A POST is sent once. A 503 from a busy gateway goes back to the caller, who decides.
+			lb_retries 0
+			lb_try_duration 0s
+
+			# Read the whole body before contacting the gateway, so a slow upload stays here.
+			request_buffers 8KB
+
+			# The gateway speaks plain HTTP/1.1 only, so there is nothing to upgrade to.
+			header_up -Upgrade
+			header_up -Connection
+
+			transport http {
+				versions 1.1
+				compression off
+				dial_timeout 2s
+				response_header_timeout 10s
+				# Less than uvicorn's 5 s, or a POST could go out on a connection it is just closing.
+				keepalive 2s
+			}
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}
+
+# Plain HTTP only redirects. Caddy answers Let's Encrypt's challenge requests before this.
+http://{$DOMAIN} {
+	log
+	header -Server
+	redir https://{$DOMAIN}{uri} 308
+}
+
+# Any other host name, for example a request to the bare IP address.
+http:// {
+	import not_found
+}
+
+https:// {
+	import not_found
+}
