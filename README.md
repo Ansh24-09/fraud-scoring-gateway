@@ -222,6 +222,7 @@ Keys travel in a header, and the gateway itself speaks plain HTTP. Anywhere outs
 | `BREAKER_FAILURE_RATE`, `BREAKER_MIN_CALLS`, `BREAKER_WINDOW_S`, `BREAKER_COOLDOWN_S` | 0.5, 50, 10, 2 | Breaker tuning |
 | `CHAOS_DELAY_MS`, `CHAOS_PROBABILITY` | 0, 0 | Inject model latency in every worker at startup |
 | `ADMIN_TOKEN` | unset (admin endpoint disabled) | Guards `/admin/chaos` |
+| `ORT_DISABLE_TELEMETRY` | `1` | Stops ONNX Runtime uploading usage events to Microsoft, which its official builds do by default |
 
 ## Limitations and next steps
 
