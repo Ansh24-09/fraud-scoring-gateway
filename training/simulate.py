@@ -1,6 +1,6 @@
 """Synthetic card-transaction generator in the spirit of PaySim.
 
-Real labelled card data (PaySim, IEEE-CIS) lives on Kaggle behind a login, so
+Real labelled card data (IEEE-CIS) lives on Kaggle behind a login, so
 the repo ships a simulator that reproduces the fraud patterns the gateway is
 meant to catch. ``train.py --data`` accepts a real CSV with the same columns.
 

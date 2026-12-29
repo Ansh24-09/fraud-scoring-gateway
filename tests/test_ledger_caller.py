@@ -1,4 +1,7 @@
-"""The caller column of the audit ledger, and upgrading a database made before it existed."""
+"""The caller column of the audit ledger, and upgrading a database made before it existed.
+
+tests/test_ledger_decisions.py covers the later schema with callers, and what the current one adds.
+"""
 
 import asyncio
 import json
@@ -86,8 +89,7 @@ async def rows(con):
 
 async def unique_indexes(con):
     found = await con.fetch("SELECT indexdef FROM pg_indexes WHERE tablename = 'auth_ledger'")
-    defs = [r["indexdef"] for r in found if "UNIQUE" in r["indexdef"] and "(id)" not in r["indexdef"]]
-    return [d[d.rindex("(") :] for d in defs]
+    return sorted(d[d.rindex("(") :] for d in (r["indexdef"] for r in found) if "UNIQUE" in d and "(id)" not in d)
 
 
 async def caller_column(con):
@@ -117,7 +119,7 @@ def spilled(spill):
     return [json.loads(line)["txn_id"] for line in spill.read_text().splitlines()] if spill.exists() else []
 
 
-UPGRADED = (("text", "NO", None), ["(caller, txn_id)"])
+UPGRADED = (("text", "NO", None), ["(decision_id)"])
 
 
 async def shape(con):
@@ -155,7 +157,9 @@ def test_upgrade_of_a_populated_table_and_again(spill):
             assert await shape(con) == UPGRADED
             assert await rows(con) == [("unknown", "t1"), ("unknown", "t2")]
             after = await con.fetch("SELECT * FROM auth_ledger ORDER BY id")
-            assert [tuple(v for k, v in r.items() if k != "caller") for r in after] == before
+            assert [
+                tuple(v for k, v in r.items() if k not in ("caller", "mode", "decision_id")) for r in after
+            ] == before
             index = await con.fetchval("SELECT 'auth_ledger_txn'::regclass::oid")
             await ensure_schema(con)
             assert await con.fetchval("SELECT 'auth_ledger_txn'::regclass::oid") == index  # not rebuilt

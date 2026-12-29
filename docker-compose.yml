@@ -12,6 +12,10 @@ services:
       API_KEYS: ${API_KEYS:-}
       ALLOW_ANONYMOUS: ${ALLOW_ANONYMOUS:-false}
       MAX_EVENT_AGE_S: ${MAX_EVENT_AGE_S:-300}  # "off" to replay the dataset
+      GATEWAY_MODE: ${GATEWAY_MODE:-enforce}  # "watch" answers APPROVE to everything and only records
+      CHALLENGER_MODEL_PATH: ${CHALLENGER_MODEL_PATH:-}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-off}
+      CARD_NUMBER_FIELDS: ${CARD_NUMBER_FIELDS:-}
       WORKERS: "2"
       MODEL_THREADS: "2"
     volumes: ["ledger-spill:/var/lib/gateway"]

@@ -6,10 +6,14 @@ Prints the key, which is not stored anywhere, and the entry to add to API_KEYS.
 from __future__ import annotations
 
 import argparse
+import os
 import secrets
 from hashlib import sha256
 
-from .auth import NAME, RESERVED_NAMES
+# The Docker image sets this, and the metrics would then need the directory, which only the gateway makes.
+os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+
+from .auth import NAME, RESERVED_NAMES  # noqa: E402
 
 
 def caller_name(value: str) -> str:

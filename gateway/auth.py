@@ -1,4 +1,4 @@
-"""Caller authentication for /v1/authorize.
+"""Caller authentication for /v1/authorize, and the admin token for /admin.
 
 Keys are long random strings (``python -m gateway.apikey``), so a plain SHA-256 is enough to
 store them, and looking the digest up in a dict leaks nothing useful through timing.
@@ -6,6 +6,7 @@ store them, and looking the digest up in a dict leaks nothing useful through tim
 
 from __future__ import annotations
 
+import hmac
 import logging
 import re
 import sys
@@ -27,6 +28,7 @@ ANONYMOUS = "anonymous"  # the caller when authentication is off
 # for rows from before it recorded callers.
 RESERVED_NAMES = frozenset({ANONYMOUS, "unknown"})
 HEADER = b"x-api-key"
+ADMIN_HEADER = b"x-admin-token"
 MAX_KEY_BYTES = 1024  # generated keys have 43; don't hash whatever a stranger sends
 
 
@@ -73,6 +75,10 @@ class Authenticator:
         if allow_anonymous:
             log.warning("ALLOW_ANONYMOUS is on: anyone who can reach this gateway can use it")
 
+    @property
+    def callers(self) -> set[str]:
+        return {ANONYMOUS} if self._anonymous is not None else {name for name, _ in self._callers.values()}
+
     def check(self, headers: Iterable[tuple[bytes, bytes]]) -> str:
         """Count the caller and return its name, or raise a 401. Works on raw bytes, so no header can fail to decode."""
         if self._anonymous is not None:
@@ -97,18 +103,49 @@ class Authenticator:
         return HTTPException(401, "missing or invalid API key", headers={"WWW-Authenticate": "ApiKey"})
 
 
-class AuthenticatedRoute(APIRoute):
-    """Checks the key, then the load, before FastAPI reads the body, which a dependency can't do."""
+class GuardedRoute(APIRoute):
+    """Runs ``admit`` before FastAPI reads the body, which a dependency can't do, and limits the body."""
+
+    @staticmethod
+    def admit(request: Request) -> None:
+        """Raise an HTTPException to refuse the request."""
+        raise NotImplementedError
 
     def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
-        handle = super().get_route_handler()
+        handle, admit = super().get_route_handler(), self.admit
 
-        async def authenticated(request: Request) -> Response:
-            request.state.caller = request.app.state.auth.check(request.scope["headers"])
-            request.app.state.admission.check()
-            return await handle(request)
+        async def guarded(request: Request) -> Response:
+            guard = request.app.state.body_guard
+            try:
+                admit(request)
+            except HTTPException as refusal:
+                guard.close_if_unread(request, refusal)
+                raise
+            return await handle(await guard.read(request))
 
-        return authenticated
+        return guarded
+
+
+class AuthenticatedRoute(GuardedRoute):
+    """Checks the key, then the caller's rate, then the load."""
+
+    @staticmethod
+    def admit(request: Request) -> None:
+        state = request.app.state
+        request.state.caller = caller = state.auth.check(request.scope["headers"])
+        state.rate_limiter.check(caller)
+        state.admission.check()
+
+
+class AdminRoute(GuardedRoute):
+    """Checks the X-Admin-Token header. Without a configured token, nobody gets in."""
+
+    @staticmethod
+    def admit(request: Request) -> None:
+        expected = request.app.state.admin_token
+        values = [value for name, value in request.scope["headers"] if name == ADMIN_HEADER]
+        if not expected or len(values) != 1 or not hmac.compare_digest(values[0], expected.encode()):
+            raise HTTPException(403, "admin token required")
 
 
 def main() -> None:

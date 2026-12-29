@@ -1,0 +1,2 @@
+# Vulnerability scanner for .github/workflows/audit.yml. See requirements.in for how to compile this.
+pip-audit==2.10.1

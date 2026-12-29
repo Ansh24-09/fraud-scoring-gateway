@@ -1,0 +1,439 @@
+# promtool test rules rules.test.yml
+# The first case has every metric, healthy. The others have only what matters for one failure. ALERTS lists
+# everything that fires, so a case also fails when an unexpected alert does. Watchdog always fires.
+rule_files: [rules.yml]
+evaluation_interval: 1m
+tests:
+  - name: "healthy"
+    interval: 1m
+    input_series:
+      - {series: 'up{job="fraud-gateway",instance="gateway:8000"}', values: '1x240'}
+      - {series: 'up{job="node",instance="node-exporter:9100"}', values: '1x240'}
+      - {series: 'fraud_decision_seconds_count', values: '0+600x240'}
+      - {series: 'fraud_decision_seconds_bucket{le="0.002"}', values: '0+599x240'}
+      - {series: 'fraud_decision_seconds_bucket{le="0.005"}', values: '0+600x240'}
+      - {series: 'fraud_decision_seconds_bucket{le="+Inf"}', values: '0+600x240'}
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="model"}', values: '0+600x240'}
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="rules_fallback"}', values: '0x240'}
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="degraded"}', values: '0x240'}
+      - {series: 'fraud_breaker_state{breaker="features"}', values: '0x240'}
+      - {series: 'fraud_shed_total', values: '0x240'}
+      - {series: 'fraud_idempotency_skipped_total{reason="timeout"}', values: '0x240'}
+      - {series: 'fraud_auth_failures_total{reason="invalid"}', values: '0x240'}
+      - {series: 'fraud_ledger_dropped_total', values: '0x240'}
+      - {series: 'fraud_ledger_spilled_total', values: '0x240'}
+      - {series: 'fraud_ops_traffic_expected', values: '1x240'}
+      - {series: 'fraud_ops_postgres_up', values: '1x240'}
+      - {series: 'fraud_ops_spill_waiting_bytes', values: '0x240'}
+      - {series: 'fraud_ops_spill_rejected_bytes', values: '0x240'}
+      - {series: 'redis_up{instance="redis:6379"}', values: '1x240'}
+      - {series: 'redis_memory_used_bytes{instance="redis:6379"}', values: '100x240'}
+      - {series: 'redis_memory_max_bytes{instance="redis:6379"}', values: '1000x240'}
+      - {series: 'redis_aof_enabled{instance="redis:6379"}', values: '1x240'}
+      - {series: 'redis_aof_last_write_status{instance="redis:6379"}', values: '1x240'}
+      - {series: 'redis_aof_last_bgrewrite_status{instance="redis:6379"}', values: '1x240'}
+      - {series: 'node_filesystem_avail_bytes{mountpoint="/disk/docker"}', values: '50x240'}
+      - {series: 'node_filesystem_size_bytes{mountpoint="/disk/docker"}', values: '100x240'}
+      - {series: 'node_textfile_scrape_error', values: '0x240'}
+      - {series: 'node_textfile_mtime_seconds{file="/disk/docker/probe.prom"}', values: '0+60x240'}
+      - {series: 'node_textfile_mtime_seconds{file="/disk/docker/backup.prom"}', values: '0+60x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_backup_last_run_success', values: '1x240'}
+      - {series: 'fraud_backup_offsite_configured', values: '1x240'}
+      - {series: 'fraud_backup_offsite_success', values: '1x240'}
+      - {series: 'fraud_backup_restore_test_success', values: '1x240'}
+      - {series: 'fraud_backup_restore_test_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_restore_test_interval_seconds', values: '604800x240'}
+      - {series: 'fraud_backup_shrunk', values: '0x240'}
+      - {series: 'alertmanager_integrations{integration="webhook"}', values: '1x240'}
+      - {series: 'alertmanager_notifications_failed_total{integration="webhook",reason="other"}', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 200m
+        exp_samples: [{labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "gateway down"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'up{job="fraud-gateway",instance="gateway:8000"}', values: '1x100 0x140'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 105m
+        exp_samples: [{labels: '{alertname="GatewayDown"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "gateway down for less than a minute"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'up{job="fraud-gateway",instance="gateway:8000"}', values: '1x100 0 1x140'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 101m
+        exp_samples: [{labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "no traffic"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_ops_traffic_expected', values: '1x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_decision_seconds_count', values: '600x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="NoTraffic"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "no traffic, none expected"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_ops_traffic_expected', values: '0x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_decision_seconds_count', values: '600x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "model bypassed for 10%"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="model"}', values: '0+540x240'}
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="rules_fallback"}', values: '0+60x240'}
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="degraded"}', values: '0x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="HighFallbackRate"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "degraded"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="model"}', values: '0x240'}
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="rules_fallback"}', values: '0x240'}
+      - {series: 'fraud_decisions_total{decision="APPROVE",path="degraded"}', values: '0+600x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="HighFallbackRate"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "breaker open, probing now and then"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_breaker_state{breaker="features"}', values: '0x50 2 2 1 2 2 1 2 2 2 2 2'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="BreakerOpen"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "slow"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_decision_seconds_bucket{le="+Inf"}', values: '0+600x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_decision_seconds_bucket{le="0.002"}', values: '0x240'}
+      - {series: 'fraud_decision_seconds_bucket{le="0.005"}', values: '0+300x240'}
+      - {series: 'fraud_decision_seconds_bucket{le="0.02"}', values: '0+600x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="HighLatency"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "overloaded"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_decision_seconds_count', values: '0+600x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_shed_total', values: '0+60x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="RequestsShed"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "duplicate protection off"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_decision_seconds_count', values: '0+600x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_idempotency_skipped_total{reason="timeout"}', values: '0+600x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="DuplicateProtectionSkipped"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "wrong keys"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_auth_failures_total{reason="invalid"}', values: '0+20x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="AuthFailuresSpiking"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "card numbers"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_card_numbers_refused_total{caller="shop",field="card_id"}', values: '0x50 0+1x190'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="CardNumbersRefused"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "rows lost"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_ledger_dropped_total', values: '0x50 3x190'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="AuditRowsLost"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "rows lost before the first scrape"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_ledger_dropped_total', values: '_x50 3x190'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="AuditRowsLost"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "rows lost, two hours ago"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_ledger_dropped_total', values: '0x50 3x190'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 170m
+        exp_samples: [{labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "rows spilled"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_ledger_spilled_total', values: '0x50 500x190'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 55m
+        exp_samples: [{labels: '{alertname="AuditRowsSpilled"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "spill file waiting"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_ops_spill_waiting_bytes', values: '900x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 70m
+        exp_samples: [{labels: '{alertname="AuditRowsNotImported"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "rows rejected"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_ops_spill_rejected_bytes', values: '900x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="AuditRowsRejected"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "postgres down"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_ops_postgres_up', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="PostgresDown"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "redis down"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'redis_up{instance="redis:6379"}', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="RedisDown"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "redis 80% full"
+    interval: 1m
+    input_series:
+      - {series: 'redis_memory_used_bytes{instance="redis:6379"}', values: '800x240'}
+      - {series: 'redis_memory_max_bytes{instance="redis:6379"}', values: '1000x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="RedisMemoryHigh"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "redis 95% full"
+    interval: 1m
+    input_series:
+      - {series: 'redis_memory_used_bytes{instance="redis:6379"}', values: '950x240'}
+      - {series: 'redis_memory_max_bytes{instance="redis:6379"}', values: '1000x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="RedisMemoryAlmostFull"}', value: 1}, {labels: '{alertname="RedisMemoryHigh"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "redis without a limit"
+    interval: 1m
+    input_series:
+      - {series: 'redis_memory_used_bytes{instance="redis:6379"}', values: '100x240'}
+      - {series: 'redis_memory_max_bytes{instance="redis:6379"}', values: '0x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "redis can't save"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'redis_aof_last_write_status{instance="redis:6379"}', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="RedisNotSaving"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "disk 90% full"
+    interval: 1m
+    input_series:
+      - {series: 'node_filesystem_avail_bytes{mountpoint="/disk/docker"}', values: '10x240'}
+      - {series: 'node_filesystem_size_bytes{mountpoint="/disk/docker"}', values: '100x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="DiskNearlyFull"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "disk 97% full"
+    interval: 1m
+    input_series:
+      - {series: 'node_filesystem_avail_bytes{mountpoint="/disk/docker"}', values: '3x240'}
+      - {series: 'node_filesystem_size_bytes{mountpoint="/disk/docker"}', values: '100x240'}
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="DiskFull"}', value: 1}, {labels: '{alertname="DiskNearlyFull"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "backup due every minute, never made"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '60x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 200m
+        exp_samples: [{labels: '{alertname="BackupTooOld"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "no backup metrics"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="BackupTooOld"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "backup failing"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_backup_last_run_success', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="BackupFailing"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "copy failing"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_backup_offsite_success', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="BackupCopyFailing"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "restore test failing"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_backup_restore_test_success', values: '0x240'}
+      - {series: 'fraud_backup_restore_test_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_restore_test_interval_seconds', values: '604800x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="RestoreTestFailing"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "ledger shrank"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_backup_shrunk', values: '1x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="LedgerShrank"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "no copy off the server"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'fraud_backup_offsite_configured', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 70m
+        exp_samples: [{labels: '{alertname="BackupOnlyOnThisServer"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "exporter down"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'up{job="node",instance="node-exporter:9100"}', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="MonitoringDown"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "probe stopped"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'node_textfile_mtime_seconds{file="/disk/docker/probe.prom"}', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="ProbeStale"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "no receiver"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'alertmanager_integrations{integration="webhook"}', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="NoAlertReceiver"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]
+  - name: "receiver refuses"
+    interval: 1m
+    input_series:
+      - {series: 'fraud_backup_last_success_timestamp_seconds', values: '0x240'}
+      - {series: 'fraud_backup_interval_seconds', values: '86400x240'}
+      - {series: 'alertmanager_notifications_failed_total{integration="webhook",reason="other"}', values: '0+1x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 60m
+        exp_samples: [{labels: '{alertname="AlertsNotDelivered"}', value: 1}, {labels: '{alertname="Watchdog"}', value: 1}]

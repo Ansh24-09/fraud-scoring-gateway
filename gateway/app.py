@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
 import os
 import time
@@ -19,13 +18,18 @@ from redis.exceptions import RedisError
 
 from . import metrics
 from .admission import Admission
-from .auth import AuthenticatedRoute, Authenticator
+from .auth import AdminRoute, AuthenticatedRoute, Authenticator
+from .body import BodyGuard
 from .breaker import CircuitBreaker
+from .cardnumbers import refuse_card_numbers
+from .challenger import Challenger
 from .config import Settings, load_settings
 from .features import RedisFeatureStore
 from .idempotency import IdempotencyConflict, IdempotencyGate, IdempotencyStore, InFlight
 from .ledger import MemoryLedger, PostgresLedger
+from .mode import announce, answer
 from .pipeline import Pipeline, breaker_gauge
+from .ratelimit import RateLimiter
 from .schemas import AuthRequest, AuthResponse
 from .scorer import OnnxScorer
 
@@ -60,9 +64,14 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        metrics.forget_dead_workers()
         # First, so that a gateway with bad authentication settings stops before it opens anything.
         app.state.auth = Authenticator(s.api_keys, s.allow_anonymous)
+        app.state.admin_token = s.admin_token
+        app.state.rate_limiter = RateLimiter(app.state.auth.callers, s.rate_limit_rps, s.rate_limit_burst)
+        app.state.body_guard = BodyGuard(s.max_body_bytes, s.body_timeout_s)
         app.state.admission = Admission(s.max_concurrent_requests)
+        announce(s.gateway_mode)
         r = aioredis.from_url(s.redis_url, decode_responses=True, max_connections=256)
         idem_r = r
         if s.idempotency_redis_url:
@@ -94,18 +103,26 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         app.state.idem = IdempotencyGate(
             IdempotencyStore(idem_r, ttl_s=s.idempotency_ttl_s), breaker, s.idempotency_budget_ms
         )
-        store = RedisFeatureStore(r, trim_slack_s=s.max_clock_skew_s)
-        app.state.pipeline = Pipeline(s, store, scorer, ledger)
+        store = RedisFeatureStore(r, trim_slack_s=s.max_clock_skew_s, live=s.max_event_age_s is not None)
+        challenger = Challenger(s.challenger_model_path, s.postgres_dsn) if s.challenger_model_path else None
+        if challenger:
+            challenger.start()
+        app.state.pipeline = Pipeline(s, store, scorer, ledger, challenger)
+        p: Pipeline = app.state.pipeline
+        log.info("thresholds: decline %s, review %s", p.decline_threshold, p.review_threshold)
         await warm_up(r, idem_r, store)
         yield
         await ledger.close()
+        if challenger:
+            await challenger.close()
         if scorer:
             scorer.close()
         await r.aclose()
         if idem_r is not r:
             await idem_r.aclose()
 
-    app = FastAPI(title="Adaptive fraud-scoring gateway", version="1.0.0", lifespan=lifespan)
+    docs = {} if s.enable_docs else {"openapi_url": None, "docs_url": None, "redoc_url": None}
+    app = FastAPI(title="Adaptive fraud-scoring gateway", version="1.0.0", lifespan=lifespan, **docs)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, exc: RequestValidationError):
@@ -115,11 +132,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     protected = APIRouter(route_class=AuthenticatedRoute)
 
-    @protected.post("/v1/authorize", response_model=AuthResponse)
+    @protected.post("/v1/authorize", response_model=AuthResponse, response_model_exclude_unset=True)
     async def authorize(
         req: AuthRequest, request: Request, idempotency_key: str | None = Header(default=None, max_length=255)
     ):
         caller: str = request.state.caller  # set by AuthenticatedRoute
+        refuse_card_numbers(req, idempotency_key, s.card_number_fields, caller)
         with request.app.state.admission:
             now = time.time()
             if req.ts > now + s.max_clock_skew_s:
@@ -134,7 +152,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(409, "this transaction is still in flight") from None
             if prior is not None:
                 metrics.IDEMPOTENT_REPLAYS.inc()
-                return {**prior, "replayed": True}
+                return {**answer(prior, s.gateway_mode), "replayed": True}
             # After the replay lookup, so that a late retry still gets its original decision.
             if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
                 if owned:
@@ -152,10 +170,19 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(protected)
 
+    admin = APIRouter(route_class=AdminRoute)
+
     @app.get("/healthz")
-    async def healthz(request: Request):
+    async def healthz():
+        # Public, so it only says that this worker answers. /admin/status has the details.
+        return {"status": "ok"}
+
+    @admin.get("/admin/status")
+    async def status(request: Request):
+        """The state of the worker that answers. The breakers of all workers are in /metrics."""
         p: Pipeline = request.app.state.pipeline
         return {
+            "mode": s.gateway_mode,
             "model": p.scorer.version if p.scorer else None,
             "model_breaker": p.model_breaker.state.name,
             "feature_breaker": p.feature_breaker.state.name,
@@ -171,19 +198,16 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
-    @app.post("/admin/chaos")
-    async def chaos(body: Chaos, request: Request, x_admin_token: str | None = Header(default=None)):
+    @admin.post("/admin/chaos")
+    async def chaos(body: Chaos, request: Request):
         """Inject model latency to demonstrate the timeout budget and the breaker."""
-        # Headers are decoded as Latin-1, so this gives back the bytes that were sent.
-        sent = (x_admin_token or "").encode("latin-1")
-        if not s.admin_token or not hmac.compare_digest(sent, s.admin_token.encode()):
-            raise HTTPException(403, "admin token required")
         scorer = request.app.state.pipeline.scorer
         if scorer is None:
             raise HTTPException(409, "no model loaded")
         scorer.chaos_delay_ms, scorer.chaos_probability = body.delay_ms, body.probability
         return body
 
+    app.include_router(admin)
     return app
 
 

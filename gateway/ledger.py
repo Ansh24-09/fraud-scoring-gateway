@@ -9,8 +9,13 @@ if that file can't be written either. ``python -m gateway.reimport`` loads the
 file back into Postgres; nothing runs it automatically. A row can be in both
 places, which ON CONFLICT makes safe to replay.
 
-A transaction is identified by its caller and the txn_id that caller chose. Rows from before
-callers were recorded have the caller ``unknown``.
+One row is one decision, identified by a ``decision_id`` made together with the entry. A transaction
+is identified by its caller and the txn_id that caller chose, and can have several decisions: the
+stored answer to a retry is gone after the idempotency TTL or a Redis restart.
+
+``decision`` is what the gateway decided, whether or not it took effect. ``mode`` says which: in
+``watch`` the caller was told APPROVE. Rows from before modes existed are ``enforce``, the only
+thing those versions could do. Rows from before callers were recorded have the caller ``unknown``.
 """
 
 from __future__ import annotations
@@ -20,9 +25,13 @@ import fcntl
 import json
 import logging
 import os
+import struct
+import uuid
+from hashlib import sha256
 from pathlib import Path
 
 from . import metrics
+from .schemas import Mode
 
 log = logging.getLogger("ledger")
 
@@ -31,12 +40,14 @@ UNKNOWN_CALLER = "unknown"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS auth_ledger (
     id            BIGSERIAL PRIMARY KEY,
+    decision_id   UUID        NOT NULL,
     caller        TEXT        NOT NULL,
     txn_id        TEXT        NOT NULL,
     card_id       TEXT        NOT NULL,
     merchant_id   TEXT        NOT NULL,
     amount        NUMERIC(12,2) NOT NULL,
     event_ts      DOUBLE PRECISION NOT NULL,
+    mode          TEXT        NOT NULL,
     decision      TEXT        NOT NULL,
     path          TEXT        NOT NULL,
     score         DOUBLE PRECISION,
@@ -48,27 +59,50 @@ CREATE TABLE IF NOT EXISTS auth_ledger (
 );
 """
 
-# Run after SCHEMA, on new and old tables alike. Adding a column with a constant default is
-# instant at any size; building the index is what takes time. The default is dropped again so
-# that an insert without a caller fails instead of being stored as unknown. The index keeps the
-# name it had when it covered txn_id alone, so that a gateway from before callers, whose startup
-# runs CREATE UNIQUE INDEX IF NOT EXISTS auth_ledger_txn, can't bring the old one back.
+# Run after SCHEMA, on new and old tables alike. Two older tables exist: without callers, and with
+# callers but without modes and decision IDs. Defaults are dropped again so that an insert that leaves
+# out a caller or a mode fails instead of being stored as unknown or enforce.
+#
+# Changing the type of decision_id rewrites the table once, which is quicker than an UPDATE and leaves
+# no dead rows. The expression must match derived_decision_id(). COALESCE keeps IDs that exist already.
+#
+# auth_ledger_txn used to be the unique index on (caller, txn_id), and before that on txn_id. The name now
+# belongs to a constraint, to stop old gateways that restart from bringing their index back: the version with
+# callers drops and recreates it, and Postgres refuses to drop a constraint's index, which rolls all of its
+# upgrade back. The version before callers creates it only if the name is free.
 UPGRADE = f"""
 ALTER TABLE auth_ledger ADD COLUMN IF NOT EXISTS caller TEXT NOT NULL DEFAULT '{UNKNOWN_CALLER}';
 ALTER TABLE auth_ledger ALTER COLUMN caller DROP DEFAULT;
+ALTER TABLE auth_ledger ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT '{Mode.enforce.value}';
+ALTER TABLE auth_ledger ALTER COLUMN mode DROP DEFAULT;
+ALTER TABLE auth_ledger ADD COLUMN IF NOT EXISTS decision_id UUID;
+ALTER TABLE auth_ledger DROP CONSTRAINT IF EXISTS auth_ledger_txn;
 DROP INDEX IF EXISTS auth_ledger_txn;
-CREATE UNIQUE INDEX auth_ledger_txn ON auth_ledger (caller, txn_id);
+DROP INDEX IF EXISTS auth_ledger_caller_txn;
+ALTER TABLE auth_ledger
+    ALTER COLUMN decision_id TYPE UUID USING coalesce(decision_id, encode(substring(sha256(
+        convert_to(caller || '/' || txn_id || '/' || decision || '/' || path, 'UTF8')
+        || float8send(event_ts) || float8send(latency_ms)) FOR 16), 'hex')::uuid),
+    ALTER COLUMN decision_id SET NOT NULL;
+ALTER TABLE auth_ledger ADD CONSTRAINT auth_ledger_txn UNIQUE (decision_id);
+CREATE INDEX auth_ledger_caller_txn ON auth_ledger (caller, txn_id);
 """
 
 # Reads only the catalog, so it neither waits for a table lock nor takes one. That rules out
 # pg_get_indexdef(), which locks the table.
 UP_TO_DATE = """
-SELECT EXISTS (
-    SELECT FROM pg_index i
-    WHERE i.indexrelid = to_regclass('auth_ledger_txn') AND i.indrelid = to_regclass('auth_ledger')
-      AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
+SELECT 2 = (
+    SELECT count(*) FROM pg_attribute
+    WHERE attrelid = to_regclass('auth_ledger') AND attname IN ('mode', 'decision_id') AND attnotnull
+) AND EXISTS (
+    SELECT FROM pg_index i JOIN pg_constraint c ON c.conindid = i.indexrelid AND c.contype = 'u'
+    WHERE i.indexrelid = to_regclass('auth_ledger_txn') AND i.indrelid = to_regclass('auth_ledger') AND i.indisvalid
       AND ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = i.indexrelid ORDER BY a.attnum)
-          = ARRAY['caller', 'txn_id']
+          = ARRAY['decision_id']
+) AND EXISTS (
+    SELECT FROM pg_index i
+    WHERE i.indexrelid = to_regclass('auth_ledger_caller_txn') AND i.indrelid = to_regclass('auth_ledger')
+      AND i.indisvalid
 )
 """
 
@@ -79,17 +113,24 @@ LOCK_TIMEOUT_MS = 3_000  # less than write_timeout_s, so that waiting for the lo
 LOCK_RETRY_S = 30.0
 
 INSERT = """
-INSERT INTO auth_ledger (caller, txn_id, card_id, merchant_id, amount, event_ts, decision, path,
-                         score, reasons, features, model_version, latency_ms)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13)
-ON CONFLICT (caller, txn_id) DO NOTHING
+INSERT INTO auth_ledger (decision_id, mode, caller, txn_id, card_id, merchant_id, amount, event_ts, decision,
+                         path, score, reasons, features, model_version, latency_ms)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15)
+ON CONFLICT (decision_id) DO NOTHING
+RETURNING 1
 """
 
 
-async def ensure_schema(con) -> None:
-    """Create the table, or upgrade one from before callers were recorded.
+def describe(e: BaseException) -> str:
+    """An error without its message: Postgres and asyncpg messages can quote the row, card included."""
+    detail = getattr(e, "sqlstate", None) or (os.strerror(e.errno) if isinstance(e, OSError) and e.errno else None)
+    return f"{type(e).__name__} ({detail})" if detail else type(e).__name__
 
-    All or nothing. An upgrade locks the table until the new index is built, so meanwhile every
+
+async def ensure_schema(con) -> None:
+    """Create the table, or upgrade an older one.
+
+    All or nothing. An upgrade locks the table until the new indexes are built, so meanwhile every
     gateway's writes time out and spill. Raises LockNotAvailableError if the table is too busy.
     """
     if await con.fetchval(UP_TO_DATE):
@@ -115,10 +156,24 @@ async def ensure_schema(con) -> None:
     log.warning("auth_ledger is up to date")
 
 
+def derived_decision_id(e: dict) -> uuid.UUID:
+    """The ID of a decision from before decisions had one.
+
+    UPGRADE computes the same for rows in the table, so a row that is there and in an old spill file is
+    still one row. It covers what tells two decisions of one transaction apart, and only values that come
+    back from Postgres exactly as they went in, which rules out the amount.
+    """
+    text = "/".join((e.get("caller", UNKNOWN_CALLER) or "", e["txn_id"], e["decision"], e["path"]))
+    numbers = struct.pack(">dd", float(e["ts"]), float(e["latency_ms"]))
+    return uuid.UUID(bytes=sha256(text.encode() + numbers).digest()[:16])
+
+
 def insert_args(e: dict) -> tuple:
-    """The parameters of INSERT for one ledger entry."""
+    """The parameters of INSERT for one ledger entry. Files spilled by older versions lack some fields."""
     return (
-        e.get("caller", UNKNOWN_CALLER),  # missing in files spilled before callers were recorded
+        uuid.UUID(str(e["decision_id"])) if "decision_id" in e else derived_decision_id(e),
+        Mode(e.get("mode", Mode.enforce)).value,
+        e.get("caller", UNKNOWN_CALLER),
         e["txn_id"],
         e["card_id"],
         e["merchant_id"],
@@ -188,8 +243,8 @@ class Ledger:
                     data = data[os.write(fd, data) :]
             finally:
                 os.close(fd)
-        except Exception:
-            log.exception("cannot write %s: %d audit rows LOST", self._spill, len(items))
+        except Exception as e:
+            log.error("cannot write %s: %d audit rows LOST: %s", self._spill, len(items), describe(e))
             metrics.LEDGER_DROPPED.inc(len(items))
         else:
             metrics.LEDGER_SPILLED.inc(len(items))
@@ -207,18 +262,22 @@ class Ledger:
             self._take_queued(self._batch)
             try:
                 async with asyncio.timeout(self._write_timeout):
-                    await self._write(self._inflight)
-                metrics.LEDGER_WRITTEN.inc(len(self._inflight))
+                    written = await self._write(self._inflight)
+                metrics.LEDGER_WRITTEN.inc(written)
             except Exception as e:  # keep serving; never let the ledger take the gateway down
                 if isinstance(e, TimeoutError):
                     # Postgres is hanging. Clear the backlog now, or waiting out the timeout
                     # batch by batch would fill the queue.
                     self._take_queued(self._q.maxsize)
-                log.exception("ledger write failed, spilling %d rows", len(self._inflight))
+                log.error("ledger write failed, spilling %d rows: %s", len(self._inflight), describe(e))
                 await asyncio.to_thread(self._spill_rows, self._inflight)
             done, self._inflight = len(self._inflight), []
             for _ in range(done):
                 self._q.task_done()
+
+    async def _write(self, items: list[dict]) -> int:
+        """Store the entries and return how many were new."""
+        raise NotImplementedError
 
     async def close(self, timeout: float = 5.0) -> None:
         """Write what is queued, for at most ``timeout`` seconds, then spill the rest."""
@@ -244,8 +303,9 @@ class MemoryLedger(Ledger):
         super().__init__(**kw)
         self.rows: list[dict] = []
 
-    async def _write(self, items: list[dict]) -> None:
+    async def _write(self, items: list[dict]) -> int:
         self.rows.extend(items)
+        return len(items)
 
 
 class PostgresLedger(Ledger):
@@ -278,20 +338,22 @@ class PostgresLedger(Ledger):
                 return
             except LockNotAvailableError:
                 log.warning("auth_ledger is in use, trying the upgrade again in %g s", LOCK_RETRY_S)
-            except Exception:
-                log.exception(
+            except Exception as e:
+                log.error(
                     "ledger schema is not ready: audit rows spill to %s until it is. Fix the cause, then"
-                    " restart the gateway or run python -m gateway.reimport, which also upgrades the table",
+                    " restart the gateway or run python -m gateway.reimport, which also upgrades the table: %s",
                     self._spill,
+                    describe(e),
                 )
                 return
             await asyncio.sleep(LOCK_RETRY_S)
 
-    async def _write(self, items: list[dict]) -> None:
+    async def _write(self, items: list[dict]) -> int:
         # Until the schema is ready this runs into write_timeout_s, which spills the backlog.
         await asyncio.wait({self._schema})
         async with self._pool.acquire() as con:
-            await con.executemany(INSERT, [insert_args(e) for e in items])
+            # Atomic like executemany, but it also returns the rows that were new.
+            return len(await con.fetchmany(INSERT, [insert_args(e) for e in items]))
 
     async def close(self) -> None:
         await super().close()

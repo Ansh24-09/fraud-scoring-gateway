@@ -1,0 +1,304 @@
+# Alerts for the gateway and what it depends on. Each one has a section in docs/operations.md.
+# Check: promtool check rules rules.yml. Unit tests: promtool test rules rules.test.yml.
+groups:
+  - name: gateway
+    rules:
+      - alert: GatewayDown
+        expr: >-
+          up{job="fraud-gateway"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "The gateway does not answer"
+          description: "Prometheus can't read its metrics, so callers probably get no decisions either."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#gatewaydown
+
+      - alert: NoTraffic
+        expr: >-
+          sum(increase(fraud_decision_seconds_count[15m])) == 0 and on() fraud_ops_traffic_expected == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "No payments are being scored"
+          description: "No decision in the last 15 minutes, at a time when TRAFFIC_EXPECTED_UTC says there should be some."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#notraffic
+
+      - alert: HighFallbackRate
+        expr: >-
+          sum(rate(fraud_decisions_total{path=~"rules_fallback|degraded"}[5m])) / sum(rate(fraud_decisions_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of decisions are made without the model"
+          description: "Normal is below 0.1%. The rules that replace the model catch far less fraud."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#highfallbackrate
+
+      - alert: BreakerOpen
+        expr: min_over_time(fraud_breaker_state[1m]) > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "The {{ $labels.breaker }} breaker is open"
+          description: "That part keeps failing or is too slow, so the gateway works without it."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#breakeropen
+
+      - alert: HighLatency
+        expr: histogram_quantile(0.99, sum by (le) (rate(fraud_decision_seconds_bucket[5m]))) > 0.01
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "1 in 100 decisions takes longer than {{ $value | humanizeDuration }}"
+          description: "The target is under 10 ms inside the gateway."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#highlatency
+
+      - alert: RequestsShed
+        expr: >-
+          sum(rate(fraud_shed_total[5m])) / (sum(rate(fraud_shed_total[5m])) + sum(rate(fraud_decision_seconds_count[5m]))) > 0.01
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of requests are refused because the gateway is overloaded"
+          description: "These payments get no decision unless the caller retries."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#requestsshed
+
+      - alert: DuplicateProtectionSkipped
+        expr: >-
+          sum(increase(fraud_idempotency_skipped_total[5m])) / clamp_min(sum(increase(fraud_decision_seconds_count[5m])), 1) > 0.01
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of payments are scored without duplicate protection"
+          description: "A retried payment may be scored twice, possibly with a different answer."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#duplicateprotectionskipped
+
+      - alert: AuthFailuresSpiking
+        expr: sum(increase(fraud_auth_failures_total[5m])) > 50
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }} requests with a missing or wrong API key in 5 minutes"
+          description: "A caller has the wrong key, or someone is guessing."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#authfailuresspiking
+
+      - alert: CardNumbersRefused
+        expr: sum by (caller, field) (increase(fraud_card_numbers_refused_total[15m])) > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.caller }} sends a {{ $labels.field }} that looks like a real card number"
+          description: "These payments are refused and not recorded."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#cardnumbersrefused
+
+  - name: ledger
+    rules:
+      # Also sees a counter that is already above 0 when Prometheus first reads it.
+      - alert: AuditRowsLost
+        expr: >-
+          increase(fraud_ledger_dropped_total[1h]) > 0 or (fraud_ledger_dropped_total > 0 unless fraud_ledger_dropped_total offset 1h)
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "Audit rows are lost for good"
+          description: "Neither Postgres nor the spill file could take them. Decisions were made that have no record."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#auditrowslost
+
+      - alert: AuditRowsSpilled
+        expr: >-
+          increase(fraud_ledger_spilled_total[15m]) > 0 or (fraud_ledger_spilled_total > 0 unless fraud_ledger_spilled_total offset 15m)
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "Audit rows go to the spill file instead of Postgres"
+          description: "Nothing is lost, but they must be imported once Postgres works again."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#auditrowsspilled
+
+      - alert: AuditRowsNotImported
+        expr: fraud_ops_spill_waiting_bytes > 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize1024 }}B of audit rows wait in the spill file"
+          description: "They are missing from Postgres and from the backups until someone imports them."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#auditrowsnotimported
+
+      - alert: AuditRowsRejected
+        expr: fraud_ops_spill_rejected_bytes > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Postgres refused some audit rows during an import"
+          description: "They are in a .rejected file and in no other place."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#auditrowsrejected
+
+  - name: stores
+    rules:
+      - alert: PostgresDown
+        expr: fraud_ops_postgres_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Postgres does not answer"
+          description: "The gateway keeps deciding, and audit rows go to the spill file."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#postgresdown
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} does not answer"
+          description: "Without redis, velocity checks are off. Without redis-idempotency, duplicate protection is off."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#redisdown
+
+      - alert: RedisMemoryHigh
+        expr: redis_memory_used_bytes / (redis_memory_max_bytes > 0) > 0.7
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} has used {{ $value | humanizePercentage }} of its memory limit"
+          description: "At 100% it refuses writes, and velocity checks or duplicate protection stop."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#redismemoryhigh
+
+      - alert: RedisMemoryAlmostFull
+        expr: redis_memory_used_bytes / (redis_memory_max_bytes > 0) > 0.9
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has used {{ $value | humanizePercentage }} of its memory limit"
+          description: "At 100% it refuses writes, and velocity checks or duplicate protection stop."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#redismemoryalmostfull
+
+      - alert: RedisNotSaving
+        expr: >-
+          redis_aof_last_write_status == 0 or redis_aof_last_bgrewrite_status == 0 or redis_aof_enabled == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} can't save its data to disk"
+          description: "It may refuse writes now, and a restart would forget data."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#redisnotsaving
+
+      - alert: DiskNearlyFull
+        expr: node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.15
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of the disk behind {{ $labels.mountpoint }} is free"
+          description: "When it is full, Postgres, Redis and the spill file all stop taking data."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#disknearlyfull
+
+      - alert: DiskFull
+        expr: node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.05
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of the disk behind {{ $labels.mountpoint }} is free"
+          description: "When it is full, Postgres, Redis and the spill file all stop taking data."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#diskfull
+
+  - name: backups
+    rules:
+      - alert: BackupTooOld
+        expr: >-
+          time() - fraud_backup_last_success_timestamp_seconds > on() fraud_backup_interval_seconds + 7200 or on() absent(fraud_backup_last_success_timestamp_seconds)
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "There is no recent backup of the audit ledger"
+          description: "The newest one is more than 2 hours overdue, or there is none."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#backuptooold
+
+      - alert: BackupFailing
+        expr: fraud_backup_last_run_success == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "The last backup attempt failed"
+          description: "It is tried again every 15 minutes."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#backupfailing
+
+      - alert: BackupCopyFailing
+        expr: fraud_backup_offsite_success == 0
+        for: 30m
+        labels: {severity: critical}
+        annotations:
+          summary: "Backups are not reaching the other machine"
+          description: "Losing this server would now lose the ledger and its newest backups."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#backupcopyfailing
+
+      - alert: RestoreTestFailing
+        expr: >-
+          fraud_backup_restore_test_success == 0 or time() - fraud_backup_restore_test_timestamp_seconds > on() fraud_backup_restore_test_interval_seconds + 86400
+        for: 30m
+        labels: {severity: critical}
+        annotations:
+          summary: "A backup could not be restored, or that has not been tested in time"
+          description: "Don't count on the backups until this is solved."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#restoretestfailing
+
+      - alert: LedgerShrank
+        expr: fraud_backup_shrunk == 1
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "The audit ledger has fewer rows than at the backup before"
+          description: "It should only ever grow. Rows were deleted, or this is another database. Old backups are kept for now."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#ledgershrank
+
+      - alert: BackupOnlyOnThisServer
+        expr: fraud_backup_offsite_configured == 0
+        for: 1h
+        labels: {severity: info}
+        annotations:
+          summary: "Backups are only stored on this server"
+          description: "If the server or its disk is lost, the ledger and every backup are lost together."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#backuponlyonthisserver
+
+  - name: monitoring
+    rules:
+      - alert: MonitoringDown
+        expr: >-
+          up{job!="fraud-gateway"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Monitoring is partly blind: {{ $labels.job }} {{ $labels.instance }} does not answer"
+          description: "Alerts that depend on it can't fire."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#monitoringdown
+
+      - alert: ProbeStale
+        expr: >-
+          time() - node_textfile_mtime_seconds{file=~".*/probe.prom"} > 120 or time() - node_textfile_mtime_seconds{file=~".*/backup.prom"} > 7200 or node_textfile_scrape_error == 1
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "The probe or the backup container stopped reporting"
+          description: "Alerts about Postgres, the spill file or backups work with old numbers."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#probestale
+
+      - alert: NoAlertReceiver
+        expr: sum(alertmanager_integrations) == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Nobody is told about alerts"
+          description: "No webhook or email is configured, so this alert is only visible here."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#noalertreceiver
+
+      - alert: AlertsNotDelivered
+        expr: sum by (integration, reason) (increase(alertmanager_notifications_failed_total[15m])) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Alerts can't be delivered by {{ $labels.integration }}"
+          description: "The receiver refuses them or can't be reached."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#alertsnotdelivered
+
+      - alert: Watchdog
+        expr: vector(1)
+        for: 0m
+        labels: {severity: none}
+        annotations:
+          summary: "Always firing, to show that alerting works"
+          description: "Alertmanager turns it into the calls to ALERT_HEARTBEAT_URL."
+          runbook_url: https://github.com/Ansh24-09/fraud-scoring-gateway/blob/main/docs/operations.md#watchdog

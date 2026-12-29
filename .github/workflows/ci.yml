@@ -1,5 +1,7 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -13,11 +15,24 @@ jobs:
         ports: ["5432:5432"]
         options: --health-cmd "pg_isready -U fraud" --health-interval 2s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: "3.13", cache: pip}
-      - run: pip install -r requirements-dev.txt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13", cache: pip, cache-dependency-path: requirements-dev.txt}
+      - run: pip install --require-hashes -r requirements-dev.txt
       - run: ruff check .
+      - name: Alert rules
+        run: >-
+          docker run --rm -v "$PWD/deploy/alerts:/alerts:ro" --entrypoint promtool prom/prometheus:v3.13.7
+          test rules /alerts/rules.test.yml
+      # The backup tests run pg_dump and pg_restore. The runner's own are newer than the server, and Postgres 16
+      # can't read what they write. Production uses the same image for both.
+      - name: Postgres 16 programs
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y --no-install-recommends postgresql-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
       - run: pytest -q
         env:
           TEST_POSTGRES_DSN: postgresql://fraud:fraud@localhost:5432/fraud
