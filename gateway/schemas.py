@@ -10,6 +10,15 @@ from pydantic import BaseModel, Field
 # control characters are refused (Postgres also rejects NUL in text).
 ID_PATTERN = r"^[A-Za-z0-9._:-]+$"
 
+# Not allowed in a caller name (auth.NAME), so the first one always ends the name, whatever the ID
+# contains. Not '|', which separates the fields of a window member.
+CALLER_SEPARATOR = "/"
+
+
+def scoped_id(caller: str, value: str) -> str:
+    """The form in which a caller's ID is stored in Redis. Callers choose IDs independently, so they can clash."""
+    return f"{caller}{CALLER_SEPARATOR}{value}"
+
 
 class Channel(StrEnum):
     pos = "pos"

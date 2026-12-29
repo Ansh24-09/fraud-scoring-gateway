@@ -148,7 +148,7 @@ def test_feature_store_down_degrades_to_request_only_rules():
 
         from gateway.schemas import AuthRequest
 
-        resp = asyncio.run(c.app.state.pipeline.decide(AuthRequest(**txn("d1"))))
+        resp = asyncio.run(c.app.state.pipeline.decide(AuthRequest(**txn("d1")), "anonymous"))
     assert resp["path"] == "degraded"
 
 

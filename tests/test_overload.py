@@ -29,11 +29,11 @@ class Held:
         self.go = threading.Event()
         self.pipeline.decide = self.decide
 
-    async def decide(self, req):
+    async def decide(self, *args):
         self.entered.release()
         while not self.go.is_set():
             await asyncio.sleep(0.005)
-        return await self.real(req)
+        return await self.real(*args)
 
 
 def test_extra_requests_are_refused_quickly_and_leave_no_trace(redis_url):
@@ -48,7 +48,7 @@ def test_extra_requests_are_refused_quickly_and_leave_no_trace(redis_url):
         assert r.status_code == 503 and r.headers["retry-after"] == "1"
         assert r.json() == {"detail": "overloaded, try again"}
         assert shed() == before + 1
-        assert not redis.Redis.from_url(redis_url).exists("idem:txn:extra")
+        assert not redis.Redis.from_url(redis_url).exists("idem:txn:anonymous/extra")
         assert c.get("/healthz").status_code == 200 and c.get("/metrics").status_code == 200
 
         held.go.set()
@@ -61,7 +61,7 @@ def test_a_failed_request_gives_its_slot_back(redis_url):
     with make_client(redis_url, max_concurrent_requests=1) as c:
         real = c.app.state.pipeline.decide
 
-        async def fail(_):
+        async def fail(*_):
             raise RuntimeError("boom")
 
         c.app.state.pipeline.decide = fail

@@ -119,6 +119,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def authorize(
         req: AuthRequest, request: Request, idempotency_key: str | None = Header(default=None, max_length=255)
     ):
+        caller: str = request.state.caller  # set by AuthenticatedRoute
         with request.app.state.admission:
             now = time.time()
             if req.ts > now + s.max_clock_skew_s:
@@ -126,7 +127,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             idem: IdempotencyGate = request.app.state.idem
             fp = IdempotencyStore.fingerprint(req.model_dump(mode="json"))
             try:
-                prior, owned = await idem.claim(req.txn_id, fp, idempotency_key)
+                prior, owned = await idem.claim(caller, req.txn_id, fp, idempotency_key)
             except IdempotencyConflict:
                 raise HTTPException(422, "txn_id or idempotency key reused with a different request body") from None
             except InFlight:
@@ -137,16 +138,16 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             # After the replay lookup, so that a late retry still gets its original decision.
             if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
                 if owned:
-                    await idem.release(req.txn_id)
+                    await idem.release(caller, req.txn_id)
                 raise HTTPException(422, "ts is too old")
             try:
-                resp = await request.app.state.pipeline.decide(req)
+                resp = await request.app.state.pipeline.decide(req, caller)
             except BaseException:
                 if owned:
-                    await idem.release(req.txn_id)
+                    await idem.release(caller, req.txn_id)
                 raise
             if owned:
-                await idem.complete(req.txn_id, fp, resp)
+                await idem.complete(caller, req.txn_id, fp, resp)
             return resp
 
     app.include_router(protected)

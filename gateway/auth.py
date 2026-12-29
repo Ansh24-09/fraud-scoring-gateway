@@ -22,6 +22,10 @@ log = logging.getLogger("gateway.auth")
 
 NAME = re.compile(r"[A-Za-z0-9._-]+")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+ANONYMOUS = "anonymous"  # the caller when authentication is off
+# Refused as configured names, because the audit ledger couldn't tell them apart: it uses "unknown"
+# for rows from before it recorded callers.
+RESERVED_NAMES = frozenset({ANONYMOUS, "unknown"})
 HEADER = b"x-api-key"
 MAX_KEY_BYTES = 1024  # generated keys have 43; don't hash whatever a stranger sends
 
@@ -39,6 +43,8 @@ def parse_api_keys(raw: str) -> dict[bytes, str]:
             raise ValueError(
                 f"API_KEYS entry {i} must be name:sha256hex, with a name of letters, digits, '.', '_', '-'"
             )
+        if name in RESERVED_NAMES:
+            raise ValueError(f"API_KEYS entry {i} uses a reserved name ({', '.join(sorted(RESERVED_NAMES))})")
         if not DIGEST.fullmatch(digest):
             raise ValueError(f"API_KEYS entry {i} must end in a SHA-256 digest of 64 lowercase hex characters")
         if names.setdefault(bytes.fromhex(digest), name) != name:
@@ -60,18 +66,18 @@ class Authenticator:
             )
         names = parse_api_keys(api_keys) if has_keys else {}
         # Resolving the metric labels here keeps them off the hot path and exports every series from the start.
-        self._callers = {digest: metrics.CALLER_REQUESTS.labels(name) for digest, name in names.items()}
+        self._callers = {digest: (name, metrics.CALLER_REQUESTS.labels(name)) for digest, name in names.items()}
         self._missing = metrics.AUTH_FAILURES.labels("missing")
         self._invalid = metrics.AUTH_FAILURES.labels("invalid")
-        self._anonymous = metrics.CALLER_REQUESTS.labels("anonymous") if allow_anonymous else None
+        self._anonymous = metrics.CALLER_REQUESTS.labels(ANONYMOUS) if allow_anonymous else None
         if allow_anonymous:
             log.warning("ALLOW_ANONYMOUS is on: anyone who can reach this gateway can use it")
 
-    def check(self, headers: Iterable[tuple[bytes, bytes]]) -> None:
-        """Count the caller, or raise a 401. Works on raw bytes, so no header can fail to decode."""
+    def check(self, headers: Iterable[tuple[bytes, bytes]]) -> str:
+        """Count the caller and return its name, or raise a 401. Works on raw bytes, so no header can fail to decode."""
         if self._anonymous is not None:
             self._anonymous.inc()
-            return
+            return ANONYMOUS
         values = [value.strip() for name, value in headers if name == HEADER]
         if not any(values):
             self._missing.inc()
@@ -80,8 +86,9 @@ class Authenticator:
         if len(values) == 1 and len(values[0]) <= MAX_KEY_BYTES:
             caller = self._callers.get(sha256(values[0]).digest())
             if caller is not None:
-                caller.inc()
-                return
+                name, requests = caller
+                requests.inc()
+                return name
         self._invalid.inc()
         raise self._refusal()
 
@@ -97,7 +104,7 @@ class AuthenticatedRoute(APIRoute):
         handle = super().get_route_handler()
 
         async def authenticated(request: Request) -> Response:
-            request.app.state.auth.check(request.scope["headers"])
+            request.state.caller = request.app.state.auth.check(request.scope["headers"])
             request.app.state.admission.check()
             return await handle(request)
 

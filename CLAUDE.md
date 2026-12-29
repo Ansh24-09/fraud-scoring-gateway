@@ -29,13 +29,14 @@ docker compose up --build                # full stack with Postgres, Prometheus,
 - **Changing `FEATURE_NAMES` requires retraining.** The gateway refuses to start if the list differs from the one in `models/fraud_lgbm.json`. Order matters: the first six features come from the request alone, and `request_only_row` sets everything after them to NaN when Redis is down.
 - **Velocity stays one atomic Lua call.** Don't add Redis round trips to it. Don't cancel a late call either (`_row_within_budget`): redis-py would drop the connection and the next request would be late too. `txn_id` stays in the card and merchant window members so that retries don't double-count, and the script leaves a transaction's own entry out.
 - **Nothing slow on the hot path.** The default `MODEL_EXECUTION=inline` runs ONNX on the event loop, so any blocking call in `authorize` or `decide` stalls every request in that worker. Ledger writes stay in the background task.
+- **A transaction is a caller plus its `txn_id`.** Use `schemas.scoped_id()` for anything in Redis that contains a `txn_id`. The ledger, API and responses keep the raw ID, with `caller` as its own column. Card and merchant windows stay shared between callers.
 - **Overload is refused early.** `gateway/admission.py` answers 503 past `MAX_CONCURRENT_REQUESTS` per worker. Keep the check before the body is read, and take the slot only after it has arrived, or slow uploads could block every caller. The load test reports these as `shed`, not as errors.
 - **Dependencies fail soft.** A slow or broken model falls back to rules (`rules_fallback`); a feature store failure gives `degraded`; an idempotency failure means deciding without duplicate protection. Every allowed breaker call must end in `record_success`, `record_failure` or `release`. New dependency calls in the pipeline need a latency budget, a breaker and a `FALLBACKS` metric label.
 - **Breakers trip on failure rate, not count.** A count-based breaker flapped at 1,500 TPS and sent 95% of traffic to the fallback.
-- **Idempotency is keyed on `txn_id`**, never on the `Idempotency-Key` header alone, or callers could get a transaction rescored.
+- **Idempotency is keyed on the caller and `txn_id`**, never on the `Idempotency-Key` header alone, or callers could get a transaction rescored.
 - **Ledger rows are written, spilled or counted as dropped**, including at shutdown. `record()` must never raise. Open the spill file only through `open_spill()`: its lock is what lets `python -m gateway.reimport` claim the file without losing rows.
 - **Redis runs with `noeviction`.** Evicting velocity keys silently hides fraud.
-- **Ledger schema creation keeps its advisory lock**, because several workers start at once. `CREATE TABLE IF NOT EXISTS` won't alter an existing table, so column changes need a migration.
+- **Ledger schema creation keeps its advisory lock**, because several workers start at once. `CREATE TABLE IF NOT EXISTS` won't alter an existing table, so column changes need a migration: extend `UPGRADE` and `UP_TO_DATE` in `ledger.py`, and test against the old schema in `tests/test_ledger_caller.py`.
 - **Split training data by time, never randomly.** A random split leaks future velocity.
 
 ## Retraining
