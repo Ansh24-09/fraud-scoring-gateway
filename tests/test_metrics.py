@@ -9,7 +9,7 @@ from prometheus_client import REGISTRY
 
 from gateway import app  # noqa: F401  (registers every metric)
 from gateway.config import ROOT
-from gateway.schemas import Decision, DecisionPath
+from gateway.schemas import Decision, DecisionPath, Mode
 
 DASHBOARD = json.loads((ROOT / "deploy/grafana/dashboards/fraud-gateway.json").read_text())
 
@@ -31,6 +31,16 @@ def test_dashboard_panels_do_not_overlap():
     assert len({p["id"] for p in DASHBOARD["panels"]}) == len(DASHBOARD["panels"])
 
 
+def test_dashboard_shows_the_mode_first_and_keeps_watch_decisions_apart():
+    panels = {p["title"]: p for p in DASHBOARD["panels"]}
+    assert panels["Mode"]["gridPos"]["y"] == 0
+    legends = {t["legendFormat"]: t["expr"] for t in panels["Mode"]["targets"]}
+    assert set(legends) == {m.name.upper() for m in Mode}
+    assert all(f'fraud_gateway_mode{{mode="{name.lower()}"}}' in expr for name, expr in legends.items())
+    assert 'mode!="watch"' in panels["Decisions in force"]["targets"][0]["expr"]
+    assert 'mode="watch"' in panels["Would-be decisions (watch mode)"]["targets"][0]["expr"]
+
+
 def test_counters_start_at_zero():
     """rate() can't see the first event of a series that appears together with it, so rare failures would be hidden."""
     code = "import gateway.metrics; from prometheus_client import generate_latest; print(generate_latest().decode())"
@@ -42,6 +52,9 @@ def test_counters_start_at_zero():
         assert len(reasons) >= 4
         for reason in reasons:
             assert f'{name}_total{{reason="{reason}"}} 0.0' in out
+    for reason in ("queue_full", "error", "not_stored", "shutdown"):
+        assert f'fraud_challenger_dropped_total{{reason="{reason}"}} 0.0' in out
     for d in Decision:
         for p in DecisionPath:
-            assert f'fraud_decisions_total{{decision="{d.value}",path="{p.value}"}} 0.0' in out
+            for m in Mode:
+                assert f'fraud_decisions_total{{decision="{d.value}",mode="{m.value}",path="{p.value}"}} 0.0' in out

@@ -21,10 +21,12 @@ from . import metrics
 from .admission import Admission
 from .auth import AuthenticatedRoute, Authenticator
 from .breaker import CircuitBreaker
+from .challenger import Challenger
 from .config import Settings, load_settings
 from .features import RedisFeatureStore
 from .idempotency import IdempotencyConflict, IdempotencyGate, IdempotencyStore, InFlight
 from .ledger import MemoryLedger, PostgresLedger
+from .mode import announce, answer
 from .pipeline import Pipeline, breaker_gauge
 from .schemas import AuthRequest, AuthResponse
 from .scorer import OnnxScorer
@@ -63,6 +65,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         # First, so that a gateway with bad authentication settings stops before it opens anything.
         app.state.auth = Authenticator(s.api_keys, s.allow_anonymous)
         app.state.admission = Admission(s.max_concurrent_requests)
+        announce(s.gateway_mode)
         r = aioredis.from_url(s.redis_url, decode_responses=True, max_connections=256)
         idem_r = r
         if s.idempotency_redis_url:
@@ -95,10 +98,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             IdempotencyStore(idem_r, ttl_s=s.idempotency_ttl_s), breaker, s.idempotency_budget_ms
         )
         store = RedisFeatureStore(r, trim_slack_s=s.max_clock_skew_s)
-        app.state.pipeline = Pipeline(s, store, scorer, ledger)
+        challenger = Challenger(s.challenger_model_path, s.postgres_dsn) if s.challenger_model_path else None
+        if challenger:
+            challenger.start()
+        app.state.pipeline = Pipeline(s, store, scorer, ledger, challenger)
         await warm_up(r, idem_r, store)
         yield
         await ledger.close()
+        if challenger:
+            await challenger.close()
         if scorer:
             scorer.close()
         await r.aclose()
@@ -115,7 +123,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     protected = APIRouter(route_class=AuthenticatedRoute)
 
-    @protected.post("/v1/authorize", response_model=AuthResponse)
+    @protected.post("/v1/authorize", response_model=AuthResponse, response_model_exclude_unset=True)
     async def authorize(
         req: AuthRequest, request: Request, idempotency_key: str | None = Header(default=None, max_length=255)
     ):
@@ -134,7 +142,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(409, "this transaction is still in flight") from None
             if prior is not None:
                 metrics.IDEMPOTENT_REPLAYS.inc()
-                return {**prior, "replayed": True}
+                return {**answer(prior, s.gateway_mode), "replayed": True}
             # After the replay lookup, so that a late retry still gets its original decision.
             if s.max_event_age_s is not None and req.ts < now - s.max_event_age_s:
                 if owned:
@@ -156,6 +164,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def healthz(request: Request):
         p: Pipeline = request.app.state.pipeline
         return {
+            "mode": s.gateway_mode,
             "model": p.scorer.version if p.scorer else None,
             "model_breaker": p.model_breaker.state.name,
             "feature_breaker": p.feature_breaker.state.name,

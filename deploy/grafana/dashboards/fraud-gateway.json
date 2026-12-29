@@ -2,13 +2,202 @@
   "uid": "fraud-gateway",
   "title": "Fraud-scoring gateway",
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
     "to": "now"
   },
   "panels": [
+    {
+      "id": 17,
+      "type": "stat",
+      "title": "Mode",
+      "description": "ENFORCE: callers get the real decisions. WATCH: every payment is answered APPROVE and nothing is blocked. If both are shown, gateways with different settings are running.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "WATCH"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ENFORCE"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(fraud_gateway_mode{mode=\"watch\"}) == 1",
+          "legendFormat": "WATCH",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "expr": "max(fraud_gateway_mode{mode=\"enforce\"}) == 1",
+          "legendFormat": "ENFORCE",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "textMode": "name",
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      }
+    },
+    {
+      "id": 18,
+      "type": "stat",
+      "title": "Would be stopped (watch mode)",
+      "description": "Share of payments that enforce mode would have declined or sent to review.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "noValue": "not in watch mode"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(fraud_decisions_total{mode=\"watch\",decision!=\"APPROVE\"}[5m])) / sum(rate(fraud_decisions_total{mode=\"watch\"}[5m]))) >= 0",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "stat",
+      "title": "Challenger model",
+      "description": "A second model that is scored for comparison only (CHALLENGER_MODEL_PATH).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "off",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "failed to load",
+                  "color": "red",
+                  "index": 0
+                },
+                "1": {
+                  "text": "loaded",
+                  "color": "green",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "min(fraud_challenger_up)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
     {
       "id": 1,
       "type": "stat",
@@ -19,7 +208,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 0,
+        "y": 4,
         "w": 4,
         "h": 4
       },
@@ -52,7 +241,7 @@
       },
       "gridPos": {
         "x": 4,
-        "y": 0,
+        "y": 4,
         "w": 4,
         "h": 4
       },
@@ -104,7 +293,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 0,
+        "y": 4,
         "w": 4,
         "h": 4
       },
@@ -157,7 +346,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 0,
+        "y": 4,
         "w": 4,
         "h": 4
       },
@@ -229,7 +418,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 4,
+        "y": 8,
         "w": 12,
         "h": 8
       },
@@ -288,7 +477,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 4,
+        "y": 8,
         "w": 12,
         "h": 8
       },
@@ -313,14 +502,14 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Decisions by outcome",
+      "title": "Decisions in force",
       "datasource": {
         "type": "prometheus",
         "uid": "prom"
       },
       "gridPos": {
         "x": 0,
-        "y": 12,
+        "y": 16,
         "w": 12,
         "h": 8
       },
@@ -333,14 +522,15 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(fraud_decisions_total[1m])) by (decision)",
+          "expr": "sum(rate(fraud_decisions_total{mode!=\"watch\"}[1m])) by (decision)",
           "legendFormat": "{{decision}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prom"
           }
         }
-      ]
+      ],
+      "description": "What callers were told in enforce mode. Empty in watch mode, where every answer is APPROVE."
     },
     {
       "id": 8,
@@ -352,7 +542,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 12,
+        "y": 16,
         "w": 12,
         "h": 8
       },
@@ -389,7 +579,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 20,
+        "y": 24,
         "w": 12,
         "h": 8
       },
@@ -421,7 +611,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 20,
+        "y": 24,
         "w": 12,
         "h": 8
       },
@@ -506,7 +696,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 28,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -590,7 +780,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 0,
+        "y": 4,
         "w": 4,
         "h": 4
       },
@@ -637,7 +827,7 @@
       },
       "gridPos": {
         "x": 20,
-        "y": 0,
+        "y": 4,
         "w": 4,
         "h": 4
       },
@@ -688,7 +878,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 28,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -722,7 +912,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 36,
+        "y": 40,
         "w": 12,
         "h": 8
       },
@@ -768,7 +958,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 36,
+        "y": 40,
         "w": 12,
         "h": 8
       },
@@ -787,6 +977,135 @@
           "refId": "A",
           "expr": "sum(rate(fraud_idempotency_skipped_total[1m])) by (reason)",
           "legendFormat": "{{reason}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Would-be decisions (watch mode)",
+      "description": "The real decisions, recorded in the ledger. Every caller got APPROVE.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(fraud_decisions_total{mode=\"watch\"}[1m])) by (decision)",
+          "legendFormat": "{{decision}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Challenger disagreements",
+      "description": "Transactions that the live and the challenger model decide differently, as live -> challenger. python -m gateway.evaluate says which one was right.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(fraud_challenger_comparisons_total{live=\"APPROVE\",challenger!=\"APPROVE\"}[1m])) by (live, challenger)",
+          "legendFormat": "{{live}} -> {{challenger}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(fraud_challenger_comparisons_total{live=\"REVIEW\",challenger!=\"REVIEW\"}[1m])) by (live, challenger)",
+          "legendFormat": "{{live}} -> {{challenger}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(fraud_challenger_comparisons_total{live=\"DECLINE\",challenger!=\"DECLINE\"}[1m])) by (live, challenger)",
+          "legendFormat": "{{live}} -> {{challenger}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Challenger coverage",
+      "description": "Scores are dropped rather than slowing down the gateway. queue_full: the challenger can't keep up.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(fraud_challenger_scored_total[1m]))",
+          "legendFormat": "scored",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(fraud_challenger_dropped_total[1m])) by (reason)",
+          "legendFormat": "dropped: {{reason}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prom"

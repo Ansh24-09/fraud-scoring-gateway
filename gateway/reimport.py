@@ -13,8 +13,9 @@ append to it, so the import then takes an exclusive lock on it. Writers hold a s
 while they append (see ``ledger.open_spill``), so once the import has had the lock, no more
 rows can arrive. The lock is released at once, so no writer ever waits for Postgres.
 
-Rows spilled before callers were recorded are stored under the caller ``unknown``. If the table
-itself is that old, the import upgrades it first, as the gateway does at startup.
+Rows spilled by older versions are completed: the caller is ``unknown``, the mode ``enforce``, and the
+decision gets an ID derived from its content, so importing such a file twice changes nothing. If the
+table itself is that old, the import upgrades it first, as the gateway does at startup.
 
 A claimed file is deleted only after its rows are committed and its rejects are on disk. If
 the import dies before that, the next run finds the claimed file and replays all of it.
@@ -35,7 +36,7 @@ from pathlib import Path
 import asyncpg
 
 from .config import load_settings
-from .ledger import INSERT, ensure_schema, insert_args
+from .ledger import INSERT, describe, ensure_schema, insert_args
 
 BATCH = 500
 
@@ -59,7 +60,7 @@ def parse(line: bytes) -> tuple:
     if not isinstance(row, dict):
         raise ValueError("not an object")
     args = insert_args(row)
-    if args[0] == "":  # Postgres refuses every other bad caller: null, not a string, or with a NUL
+    if row.get("caller") == "":  # Postgres refuses every other bad caller: null, not a string, or with a NUL
         raise ValueError("empty caller")
     return args
 
@@ -70,7 +71,7 @@ async def insert(con, rows: list[tuple[bytes, tuple]], rejects: list[bytes]) -> 
         return 0
     try:
         # fetchmany is atomic: it commits every row or none.
-        return len(await con.fetchmany(INSERT + "RETURNING txn_id", [args for _, args in rows]))
+        return len(await con.fetchmany(INSERT, [args for _, args in rows]))
     except BAD_ROW:
         if len(rows) == 1:
             rejects.append(rows[0][0])
@@ -91,7 +92,7 @@ async def import_file(con, claimed: Path, rejects_path: Path) -> bool:
             for line in lines:
                 try:
                     rows.append((line, parse(line)))
-                except (ValueError, KeyError, TypeError, RecursionError):
+                except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                     rejects.append(line)
             inserted += await insert(con, rows, rejects)
             total += len(lines)
@@ -141,8 +142,7 @@ def main() -> int:
     try:
         return asyncio.run(run(s.postgres_dsn, s.ledger_spill_path))
     except Exception as e:
-        # Only the type: Postgres and asyncpg messages can quote the row, card included.
-        print(f"reimport: stopped by {type(e).__name__}. No rows are lost; run it again.", file=sys.stderr)
+        print(f"reimport: stopped by {describe(e)}. No rows are lost; run it again.", file=sys.stderr)
         return 1
 
 

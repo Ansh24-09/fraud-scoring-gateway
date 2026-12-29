@@ -238,6 +238,7 @@ class SlowLedger(Ledger):
         if self.error:
             raise self.error
         self.rows.extend(items)
+        return len(items)
 
 
 def spilled(path):

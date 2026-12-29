@@ -13,6 +13,22 @@ import numpy as np
 import onnxruntime as ort
 
 from .features import FEATURE_NAMES
+from .schemas import Decision
+
+
+def live_thresholds(meta: dict, review: float | None, decline: float | None) -> tuple[float, float]:
+    """(review, decline): the overrides from the settings, or else the ones chosen at training time."""
+    trained = meta.get("thresholds") or {}
+    return (
+        review if review is not None else trained.get("review", 0.35),
+        decline if decline is not None else trained.get("decline", 0.80),
+    )
+
+
+def decide(score: float, review: float, decline: float) -> Decision:
+    if score >= decline:
+        return Decision.decline
+    return Decision.review if score >= review else Decision.approve
 
 
 class ModelTimeout(Exception):
@@ -67,6 +83,9 @@ class OnnxScorer:
             time.sleep(self.chaos_delay_ms / 1000.0)
         probs = self._sess.run([self._prob_output], {self._input: row.reshape(1, -1)})[0]
         return float(probs[0][1])
+
+    def score_batch(self, rows: np.ndarray) -> np.ndarray:
+        return self._sess.run([self._prob_output], {self._input: rows})[0][:, 1]
 
     def score_sync(self, row: np.ndarray) -> float:
         return self._infer(row)
