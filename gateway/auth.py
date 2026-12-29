@@ -91,13 +91,14 @@ class Authenticator:
 
 
 class AuthenticatedRoute(APIRoute):
-    """Runs the check before FastAPI reads the body, which a dependency can't do."""
+    """Checks the key, then the load, before FastAPI reads the body, which a dependency can't do."""
 
     def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
         handle = super().get_route_handler()
 
         async def authenticated(request: Request) -> Response:
             request.app.state.auth.check(request.scope["headers"])
+            request.app.state.admission.check()
             return await handle(request)
 
         return authenticated
