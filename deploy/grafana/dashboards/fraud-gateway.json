@@ -2,7 +2,7 @@
   "uid": "fraud-gateway",
   "title": "Fraud-scoring gateway",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -20,7 +20,7 @@
       "gridPos": {
         "x": 0,
         "y": 0,
-        "w": 6,
+        "w": 4,
         "h": 4
       },
       "fieldConfig": {
@@ -36,45 +36,121 @@
           "datasource": {
             "type": "prometheus",
             "uid": "prom"
-          }
+          },
+          "instant": true,
+          "range": false
         }
       ]
     },
     {
       "id": 2,
       "type": "stat",
-      "title": "P99 decision latency",
+      "title": "P99 latency",
       "datasource": {
         "type": "prometheus",
         "uid": "prom"
       },
       "gridPos": {
-        "x": 6,
+        "x": 4,
         "y": 0,
-        "w": 6,
+        "w": 4,
         "h": 4
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s"
+          "unit": "s",
+          "noValue": "no traffic",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.007
+              },
+              {
+                "color": "red",
+                "value": 0.02
+              }
+            ]
+          }
         },
         "overrides": []
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum(rate(fraud_decision_seconds_bucket[1m])) by (le))",
+          "expr": "histogram_quantile(0.99, sum(rate(fraud_decision_seconds_bucket[1m])) by (le)) >= 0",
           "datasource": {
             "type": "prometheus",
             "uid": "prom"
-          }
+          },
+          "instant": true,
+          "range": false
         }
-      ]
+      ],
+      "description": "Green below 7 ms, the feature and model budgets together (4 + 3 ms). Red from 20 ms."
     },
     {
       "id": 3,
       "type": "stat",
-      "title": "Model fallback rate",
+      "title": "Fallback rate",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "noValue": "no traffic",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.01
+              },
+              {
+                "color": "red",
+                "value": 0.1
+              }
+            ]
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(1 - sum(rate(fraud_decisions_total{path=\"model\"}[1m])) / sum(rate(fraud_decisions_total{path!=\"hard_rule\"}[1m]))) >= 0",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "description": "Share of decisions made without the model's score, leaving out hard rules. Orange from 1%, red from 10%."
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Model breaker",
       "datasource": {
         "type": "prometheus",
         "uid": "prom"
@@ -82,43 +158,51 @@
       "gridPos": {
         "x": 12,
         "y": 0,
-        "w": 6,
+        "w": 4,
         "h": 4
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit"
-        },
-        "overrides": []
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "1 - sum(rate(fraud_decisions_total{path=\"model\"}[1m])) / sum(rate(fraud_decisions_total{path!=\"hard_rule\"}[1m]))",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prom"
+          "unit": "none",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "closed",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "half-open",
+                  "color": "orange",
+                  "index": 1
+                },
+                "2": {
+                  "text": "open",
+                  "color": "red",
+                  "index": 2
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              }
+            ]
           }
-        }
-      ]
-    },
-    {
-      "id": 4,
-      "type": "stat",
-      "title": "Model breaker (0 closed, 2 open)",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "prom"
-      },
-      "gridPos": {
-        "x": 18,
-        "y": 0,
-        "w": 6,
-        "h": 4
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "none"
         },
         "overrides": []
       },
@@ -129,7 +213,9 @@
           "datasource": {
             "type": "prometheus",
             "uid": "prom"
-          }
+          },
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -259,7 +345,7 @@
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Fallbacks by reason",
+      "title": "Fallbacks and slow model calls",
       "datasource": {
         "type": "prometheus",
         "uid": "prom"
@@ -272,7 +358,11 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps"
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "axisSoftMax": 1
+          }
         },
         "overrides": []
       },
@@ -286,7 +376,8 @@
             "uid": "prom"
           }
         }
-      ]
+      ],
+      "description": "model_over_budget is a slow model call whose score was still used. Every other reason means the decision was made without the model."
     },
     {
       "id": 9,
@@ -322,7 +413,7 @@
     },
     {
       "id": 10,
-      "type": "timeseries",
+      "type": "state-timeline",
       "title": "Breaker state",
       "datasource": {
         "type": "prometheus",
@@ -336,7 +427,50 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "none"
+          "unit": "none",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "closed",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "half-open",
+                  "color": "orange",
+                  "index": 1
+                },
+                "2": {
+                  "text": "open",
+                  "color": "red",
+                  "index": 2
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              }
+            ]
+          },
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 0
+          }
         },
         "overrides": []
       },
@@ -350,7 +484,17 @@
             "uid": "prom"
           }
         }
-      ]
+      ],
+      "options": {
+        "showValue": "auto",
+        "mergeValues": true,
+        "rowHeight": 0.8,
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
     },
     {
       "id": 11,
@@ -368,15 +512,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps"
+          "unit": "suffix: rows/s",
+          "min": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "spilled to disk"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "lost"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
       },
       "targets": [
         {
           "refId": "A",
           "expr": "sum(rate(fraud_ledger_rows_total[1m]))",
-          "legendFormat": "written/s",
+          "legendFormat": "written",
           "datasource": {
             "type": "prometheus",
             "uid": "prom"
@@ -385,7 +561,223 @@
         {
           "refId": "B",
           "expr": "sum(rate(fraud_ledger_spilled_total[1m]))",
-          "legendFormat": "spilled/s",
+          "legendFormat": "spilled to disk",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(fraud_ledger_dropped_total[1m]))",
+          "legendFormat": "lost",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        }
+      ],
+      "description": "Spilled rows are safe on disk; load them with python -m gateway.reimport. Lost rows are gone."
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Rows lost",
+      "description": "Rows that reached neither Postgres nor the spill file, in the time range shown. Should be 0.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ceil(sum(increase(fraud_ledger_dropped_total[$__range])))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Refused / s",
+      "description": "Requests without a valid API key.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.1
+              },
+              {
+                "color": "red",
+                "value": 10
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(fraud_auth_failures_total[1m]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          },
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Requests by caller",
+      "description": "Authenticated requests by the caller names in API_KEYS.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(fraud_caller_requests_total[1m])) by (caller)",
+          "legendFormat": "{{caller}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Refused by reason",
+      "description": "missing: no X-API-Key header. invalid: a key that isn't in API_KEYS.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "axisSoftMax": 1
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(fraud_auth_failures_total[1m])) by (reason)",
+          "legendFormat": "{{reason}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prom"
+          }
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "No duplicate protection",
+      "description": "The idempotency Redis was slow or down, so a retry of these transactions may be scored twice.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 36,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "axisSoftMax": 1
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(fraud_idempotency_skipped_total[1m])) by (reason)",
+          "legendFormat": "{{reason}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prom"
