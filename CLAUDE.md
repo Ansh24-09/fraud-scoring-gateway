@@ -25,6 +25,11 @@ docker compose up --build                # full stack with Postgres, Prometheus,
 - **Authentication fails closed.** The gateway must refuse to start without `API_KEYS` or an explicit `ALLOW_ANONYMOUS=true`. Don't add a default key or default anonymous access to the code, `Dockerfile` or `docker-compose.yml`; only `bench/serve.sh`, which binds 127.0.0.1, may default to anonymous. Never log or commit a key.
 - **Old events are refused by default** (`MAX_EVENT_AGE_S`), because back-dating dodges the velocity checks. The dataset is from January 2026, so load tests need `MAX_EVENT_AGE_S=off`; `bench/serve.sh` sets it. Don't loosen the default to make a replay work.
 - **ONNX Runtime's telemetry stays off.** `gateway/__init__.py` sets `ORT_DISABLE_TELEMETRY` before `onnxruntime` is imported. A script outside `gateway/` and `training/` must import `gateway` first.
+- **Watch mode blocks nobody.** Only `mode.answer()` changes what callers see; the ledger and metrics keep the real decision with its mode. `docker-compose.prod.yml` defaults to `watch`, and that must stay so until the model has proved itself on real outcomes.
+- **Never store, log or echo a card number.** Check any new stored ID in `cardnumbers.py`, and never log database error messages, which can quote rows.
+- **New routes that take a body use `AuthenticatedRoute` or `AdminRoute`**, which check access before reading the body and limit it.
+- **Live velocity uses the server's clock**, never the caller's `ts`, or callers can hide from it. Only a replay (`MAX_EVENT_AGE_S=off`) uses `ts`.
+- **The challenger model stays off the hot path** and never affects a decision.
 - **Features have two implementations** in `gateway/features.py`: `VELOCITY_LUA` (online) and `ReferenceFeatureState` (training). Change both together and keep the parity test passing.
 - **Changing `FEATURE_NAMES` requires retraining.** The gateway refuses to start if the list differs from the one in `models/fraud_lgbm.json`. Order matters: the first six features come from the request alone, and `request_only_row` sets everything after them to NaN when Redis is down.
 - **Velocity stays one atomic Lua call.** Don't add Redis round trips to it. Don't cancel a late call either (`_row_within_budget`): redis-py would drop the connection and the next request would be late too. `txn_id` stays in the card and merchant window members so that retries don't double-count, and the script leaves a transaction's own entry out.
@@ -36,7 +41,7 @@ docker compose up --build                # full stack with Postgres, Prometheus,
 - **Idempotency is keyed on the caller and `txn_id`**, never on the `Idempotency-Key` header alone, or callers could get a transaction rescored.
 - **Ledger rows are written, spilled or counted as dropped**, including at shutdown. `record()` must never raise. Open the spill file only through `open_spill()`: its lock is what lets `python -m gateway.reimport` claim the file without losing rows.
 - **Redis runs with `noeviction`.** Evicting velocity keys silently hides fraud.
-- **Ledger schema creation keeps its advisory lock**, because several workers start at once. `CREATE TABLE IF NOT EXISTS` won't alter an existing table, so column changes need a migration: extend `UPGRADE` and `UP_TO_DATE` in `ledger.py`, and test against the old schema in `tests/test_ledger_caller.py`.
+- **Ledger schema creation keeps its advisory lock**, because several workers start at once. `CREATE TABLE IF NOT EXISTS` won't alter an existing table, so column changes need a migration: extend `UPGRADE` and `UP_TO_DATE` in `ledger.py`, and test against the old schemas in `tests/test_ledger_caller.py` and `tests/test_ledger_decisions.py`. A row is one `decision_id`; `derived_decision_id()` and `UPGRADE` must agree. Keep the constraint name `auth_ledger_txn`: it stops old gateways from recreating their index.
 - **Split training data by time, never randomly.** A random split leaks future velocity.
 
 ## Retraining
@@ -44,6 +49,7 @@ docker compose up --build                # full stack with Postgres, Prometheus,
 ```bash
 python -m training.simulate   # writes data/transactions.csv (gitignored)
 python -m training.train      # overwrites models/ and reports/ in place
+python -m training.reference  # then this, or gateway.drift refuses the new model
 ```
 
 - `models/fraud_lgbm.onnx` and `models/fraud_lgbm.json` are a pair (the JSON holds the version, feature list and thresholds). Commit them together.
@@ -53,5 +59,5 @@ python -m training.train      # overwrites models/ and reports/ in place
 ## Conventions
 
 - Runtime settings go in `gateway/config.py`, read from env vars. Add new ones to the README table.
-- `requirements.txt` is serving only (it is what the Docker image installs). Training, test and lint packages go in `requirements-dev.txt`. Pin exact versions.
+- `requirements.txt` is serving only (it is what the Docker image installs). Training, test and lint packages go in `requirements-dev.txt`. Edit `requirements*.in` and recompile the hashed `.txt` lock files; never edit those by hand.
 - Don't edit benchmark or model numbers in the README by hand; rerun `bench/loadtest.py` or training and quote the output.

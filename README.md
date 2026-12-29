@@ -71,15 +71,29 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 | Training | `training/` | Data simulator, feature replay, LightGBM, ONNX export, report |
 | Benchmarks | `bench/` | Open-loop multi-process load generator, chart |
 
+## Before real payments
+
+The model has only seen simulated payments, so start in **watch mode**: `GATEWAY_MODE=watch` answers `APPROVE` to everything, returns the real decision as `would_decide`, and records it. [docs/deploy.md](docs/deploy.md) sets this up on a server with HTTPS, and [docs/operations.md](docs/operations.md) covers backups and alerts.
+
+| Command | What it does |
+|---|---|
+| `python -m gateway.outcomes FILE.csv` | Loads what payments turned out to be: `caller,txn_id,outcome,source,time` |
+| `python -m gateway.evaluate` | Precision, recall and false-positive rate against those outcomes, with confidence intervals |
+| `python -m gateway.drift` | How far recent traffic is from the training data (PSI). On real payments, drift is expected at first |
+| `python -m training.reference` | Makes the profile that `gateway.drift` compares with. Run it after each training |
+| `python -m gateway.challenger X.onnx` | Checks a second model. With `CHALLENGER_MODEL_PATH` it then scores next to the live one, without affecting decisions |
+
+Callers must treat every answer other than 200, and a timeout, as "carry on with the payment" while the gateway only watches. Decide one thing before `GATEWAY_MODE=enforce`: when Redis is down, the rules that take over approve a domestic online charge of 9,999 at a high-risk merchant (score 0.27).
+
 ## Design decisions
 
 **What the model owns and what code owns.** The model scores patterns that rules express badly, such as many weak signals together (a new merchant, plus a high-risk category, plus an amount spike, plus a burst at that merchant). Code owns anything with a correctness or legal guarantee. Blocklists, sanctioned countries, the absolute amount cap and an extreme velocity cap decline *before* the model runs, and the model cannot override them. Idempotency and the ledger never depend on the model.
 
-**One round trip for features.** All velocity features come from one Lua script: it trims the windows, computes counts and sums over 1 minute, 1 hour and 24 hours, counts distinct merchants and checks whether the merchant is new, then appends the event. A call that misses its budget is left to finish in the background, because cancelling it would drop the connection and make the next request late too. Connections are opened and the script is loaded at startup for the same reason. The script is atomic, so concurrent requests on the same card can't race. The card's window member includes `txn_id`, so a network retry re-adds the same member instead of counting the transaction twice, and a transaction that is scored again leaves its own entry out.
+**One round trip for features.** All velocity features come from one Lua script: it trims the windows, computes counts and sums over 1 minute, 1 hour and 24 hours, counts distinct merchants and checks whether the merchant is new, then appends the event. It keeps a card's newest 1,000 transactions, because it reads them all each time, and it refuses to run when Redis is full (this needs Redis 7). A call that misses its budget is left to finish in the background, because cancelling it would drop the connection and make the next request late too. Connections are opened and the script is loaded at startup for the same reason. The script is atomic, so concurrent requests on the same card can't race. The card's window member includes `txn_id`, so a network retry re-adds the same member instead of counting the transaction twice, and a transaction that is scored again leaves its own entry out.
 
-**One decision per transaction, unless Redis is down.** Idempotency is keyed on the caller and `txn_id`, so callers can't use up or replay each other's IDs. An `Idempotency-Key` header is an extra check and can't be used to get a transaction scored again. If the idempotency store is slow or down, the gateway keeps answering without duplicate protection. During that time a retry may be scored twice, and the ledger keeps only the first decision. `fraud_idempotency_skipped_total` counts these requests.
+**One decision per transaction, unless Redis is down.** Idempotency is keyed on the caller and `txn_id`, so callers can't use up or replay each other's IDs. An `Idempotency-Key` header is an extra check and can't be used to get a transaction scored again. If the idempotency store is slow or down, the gateway keeps answering without duplicate protection. During that time a retry may be scored twice, and the ledger keeps both decisions. `fraud_idempotency_skipped_total` counts these requests.
 
-**Event time is checked.** The velocity windows run on the client's `ts`, so one fast clock could delete history that other cards still need. A `ts` more than 5 minutes ahead of the server is refused, and trimming lags the windows by the same margin. A `ts` more than `MAX_EVENT_AGE_S` old (5 minutes by default) is refused too, because back-dated events could dodge the velocity checks. A late retry of a transaction that was already decided still gets its stored decision. Both get a 422. The load test replays data from January 2026, so it needs `MAX_EVENT_AGE_S=off`; `bench/serve.sh` sets that. Don't turn the limit off in production.
+**The caller's clock isn't trusted.** The velocity windows run on the server's clock. If they ran on the client's `ts`, each transaction dated just before the last one would see no history. The `ts` that was sent goes into the ledger. Only with `MAX_EVENT_AGE_S=off`, for replaying old data, do the windows use it, and then one fast clock could delete history that other cards still need. A `ts` more than 5 minutes ahead of the server is refused, and trimming lags the windows by the same margin. A `ts` more than `MAX_EVENT_AGE_S` old (5 minutes by default) is refused too. A late retry of a transaction that was already decided still gets its stored decision. Both get a 422. The load test replays data from January 2026, so it needs `MAX_EVENT_AGE_S=off`; `bench/serve.sh` sets that. Don't turn the limit off in production.
 
 **No training/serving skew.** Training builds features by replaying transactions through `ReferenceFeatureState`, a plain Python version of the exact window rules. `tests/test_features_parity.py` replays the same events through Redis and asserts both versions agree on every feature.
 
@@ -198,20 +212,20 @@ Callers of `/v1/authorize` send their key in an `X-API-Key` header. A missing or
 * **Rotate:** create a second key with the same name, add its entry next to the old one and restart. Move the caller to the new key, then remove the old entry and restart again.
 * **Run without keys:** `ALLOW_ANONYMOUS=true` turns authentication off, for local development and benchmarks only. The gateway refuses to start if both settings are used, or neither.
 
-`/healthz` and `/metrics` need no key, so that health probes and Prometheus work without one. They show the model version, decision thresholds and caller names, so don't expose them publicly. `/admin/chaos` has its own `X-Admin-Token`.
+`/healthz` and `/metrics` need no key, so that health probes and Prometheus work without one. `/healthz` only says that the gateway answers. `/metrics` shows caller names, so don't expose it publicly. `/admin/status` (mode, model, thresholds, breakers) and `/admin/chaos` need the `X-Admin-Token` header, and nobody gets in without a configured `ADMIN_TOKEN`. `/docs` and `/openapi.json` are off unless `ENABLE_DOCS=true`.
 
 Keys travel in a header, and the gateway itself speaks plain HTTP. Anywhere outside localhost, put TLS in front of it.
 
 `fraud_auth_failures_total{reason}` counts refused requests and `fraud_caller_requests_total{caller}` counts requests per caller.
 
-### Upgrading from a version without callers in the ledger
+### Upgrading an older audit ledger
 
-The first start adds a `caller` column to `auth_ledger` and rebuilds its unique index on `(caller, txn_id)`. Existing rows get the caller `unknown`.
+The first start brings `auth_ledger` up to date: it adds `caller`, `mode` and `decision_id`. Rows from before get the caller `unknown`, the mode `enforce` and an ID made from their content.
 
-* The table is locked while the index is built (under 2 seconds for a million rows on a laptop). The gateway keeps answering, and audit rows go to the spill file meanwhile.
-* Gateways still running the old version can't write to the upgraded table. They spill every row, so once they are gone, run `python -m gateway.reimport` wherever a spill file was written.
-* A retry that spans the upgrade is scored again and may appear twice in the ledger, once as `unknown`, because older stored decisions don't say which caller they belong to. This ends 24 hours after the upgrade.
-* If the upgrade fails, the gateway logs why and spills audit rows until it is restarted or `python -m gateway.reimport` succeeds.
+* The table is rewritten and locked meanwhile (16 to 18 seconds for a million rows on a laptop). Have free disk space for a second copy of it. The gateway keeps answering, and audit rows go to the spill file.
+* Gateways still running the old version can't write to the upgraded table. They spill every row, and they ignore `GATEWAY_MODE`. Once they are gone, run `python -m gateway.reimport` wherever a spill file was written.
+* Coming from a version without callers, a retry that spans the upgrade is scored again, for up to 24 hours.
+* If the upgrade fails, nothing is changed, the gateway logs why, and audit rows spill until it is restarted or `python -m gateway.reimport` succeeds.
 
 ## Configuration
 
@@ -219,6 +233,12 @@ The first start adds a `caller` column to `auth_ledger` and rebuilds its unique 
 |---|---|---|
 | `API_KEYS` | unset | Callers allowed to use `/v1/authorize`, as comma-separated `name:sha256hex`; see [Authentication](#authentication) |
 | `ALLOW_ANONYMOUS` | `false` | `true` turns authentication off, for local use only; can't be combined with `API_KEYS` |
+| `GATEWAY_MODE` | `enforce` | `watch` answers `APPROVE` to everything and only records. `docker-compose.prod.yml` defaults to `watch` |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | off / one second's worth | Per caller and per worker; further requests get a 429 |
+| `MAX_BODY_BYTES` / `BODY_TIMEOUT_S` | 16384 / 5 | Larger bodies get a 413, slower ones a 408 |
+| `CARD_NUMBER_FIELDS` | all four | Which of `card_id,txn_id,merchant_id,idempotency_key` are refused (422) if they look like a real card number; `off` for none. About 1 in 10 all-digit `card_id`s of 13 to 19 digits is refused by mistake |
+| `ENABLE_DOCS` | `false` | `true` serves `/docs`, `/redoc` and `/openapi.json` |
+| `CHALLENGER_MODEL_PATH` | unset | A second ONNX model to score next to the live one |
 | `REDIS_URL` | `redis://localhost:6379/0` | Feature store, and idempotency keys unless the next one is set |
 | `IDEMPOTENCY_REDIS_URL` | unset (uses `REDIS_URL`) | Separate Redis for idempotency keys |
 | `POSTGRES_DSN` | unset (in-memory ledger) | Audit ledger |
@@ -234,14 +254,14 @@ The first start adds a `caller` column to `auth_ledger` and rebuilds its unique 
 | `SANCTIONED_COUNTRIES`, `BLOCKED_CARDS`, `BLOCKED_MERCHANTS` | `KP,IR,SY,CU`, empty, empty | Comma-separated lists |
 | `BREAKER_FAILURE_RATE`, `BREAKER_MIN_CALLS`, `BREAKER_WINDOW_S`, `BREAKER_COOLDOWN_S` | 0.5, 50, 10, 2 | Breaker tuning |
 | `CHAOS_DELAY_MS`, `CHAOS_PROBABILITY` | 0, 0 | Inject model latency in every worker at startup |
-| `ADMIN_TOKEN` | unset (admin endpoint disabled) | Guards `/admin/chaos` |
+| `ADMIN_TOKEN` | unset (admin pages disabled) | Guards `/admin/status` and `/admin/chaos` |
 | `ORT_DISABLE_TELEMETRY` | `1` | Stops ONNX Runtime uploading usage events to Microsoft, which its official builds do by default |
 
 ## Limitations and next steps
 
-* **The data is synthetic.** The simulator (`training/simulate.py`) models four fraud patterns plus legitimate travel and occasional big purchases. Real data is messier, so treat the model metrics as proof the pipeline works, not as production accuracy. `train.py --data` takes a real CSV with the same columns, for example PaySim or IEEE-CIS mapped to this schema.
+* **The data is synthetic.** The simulator (`training/simulate.py`) models four fraud patterns plus legitimate travel and occasional big purchases. Real data is messier, so treat the model metrics as proof the pipeline works, not as production accuracy. `train.py --data` takes a real CSV with the same columns.
 * **One machine.** The load generator shares the CPU with the server. Separate machines would give cleaner tail numbers.
-* **Caller keys are basic.** Every key has the same rights, there are no per-caller rate limits, and adding or removing a key needs a restart. The velocity windows are shared on purpose, because fraud on a card shows up across callers, so one caller's traffic can affect another's decisions on the same card.
+* **Caller keys are basic.** Every key has the same rights, the optional rate limit is per worker, and adding or removing a key needs a restart. The velocity windows are shared on purpose, because fraud on a card shows up across callers, so one caller's traffic can affect another's decisions on the same card.
 * **Redis Cluster.** Card keys use hash tags, but the merchant window sits in a separate key. On a cluster it would need its own call or a co-located merchant shard.
 * **Explanations.** The reason codes are rule hits. Per-decision SHAP values (TreeSHAP is cheap for this model size) would give better reason codes for disputes.
-* **Model rollout.** Next steps would be shadow scoring of a candidate model against the live one, then a canary by card hash, plus drift monitoring on feature distributions.
+* **Model rollout.** A candidate model can score next to the live one. The next step would be a canary by card hash.
