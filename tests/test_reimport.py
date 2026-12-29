@@ -37,6 +37,10 @@ def sql(query):
     return asyncio.run(go())
 
 
+def callers():
+    return [tuple(r) for r in sql("SELECT caller, txn_id FROM auth_ledger ORDER BY caller, txn_id")]
+
+
 def txn_ids():
     return sorted(r["txn_id"] for r in sql("SELECT txn_id FROM auth_ledger"))
 
@@ -130,6 +134,15 @@ def test_import_then_run_again(spill, capsys):
 
 
 @needs_postgres
+def test_duplicates_are_counted_per_caller(spill, capsys):
+    old = entry("t1")  # spilled before entries had a caller
+    write(spill, old, entry("t1", caller="a"), entry("t1", caller="b"), entry("t1", caller="a"), old)
+    assert reimport.main() == 0
+    assert "3 inserted, 2 already existed, 0 rejected" in capsys.readouterr().out
+    assert callers() == [("a", "t1"), ("b", "t1"), ("unknown", "t1")]
+
+
+@needs_postgres
 def test_bad_rows_go_to_the_rejects_file(spill, capsys):
     bad = [
         b'{"txn_id": "torn", "card_id": "' + CARD.encode(),
@@ -140,14 +153,15 @@ def test_bad_rows_go_to_the_rejects_file(spill, capsys):
         json.dumps(entry("wrong-type", amount=CARD)).encode(),
         json.dumps(entry("too-big", amount=1e12)).encode(),
         json.dumps(entry("nul-byte", reasons=["\0"])).encode(),
+        *(json.dumps(entry("bad-caller", caller=c)).encode() for c in (None, "", 7, ["a"], "a\0b", "\ud800")),
     ]
     good = [json.dumps(entry(f"t{i}")).encode() for i in range(len(bad))]
     spill.write_bytes(b"".join(g + b"\n" + b + b"\n" for g, b in zip(good, bad, strict=True)))
     assert reimport.main() == 2
     out = capsys.readouterr()
-    assert "8 inserted, 0 already existed, 8 rejected" in out.out
+    assert f"{len(bad)} inserted, 0 already existed, {len(bad)} rejected" in out.out
     assert CARD not in out.out + out.err
-    assert txn_ids() == [f"t{i}" for i in range(8)]
+    assert txn_ids() == sorted(f"t{i}" for i in range(len(bad)))
     (rejects,) = spill.parent.glob("*.rejected-*")
     assert sorted(rejects.read_bytes().splitlines()) == sorted(bad)
     assert rejects.stat().st_mode & 0o777 == 0o600

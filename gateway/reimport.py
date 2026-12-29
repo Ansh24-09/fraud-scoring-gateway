@@ -13,6 +13,9 @@ append to it, so the import then takes an exclusive lock on it. Writers hold a s
 while they append (see ``ledger.open_spill``), so once the import has had the lock, no more
 rows can arrive. The lock is released at once, so no writer ever waits for Postgres.
 
+Rows spilled before callers were recorded are stored under the caller ``unknown``. If the table
+itself is that old, the import upgrades it first, as the gateway does at startup.
+
 A claimed file is deleted only after its rows are committed and its rejects are on disk. If
 the import dies before that, the next run finds the claimed file and replays all of it.
 """
@@ -51,6 +54,16 @@ def claimed_files(spill: Path) -> list[Path]:
     return sorted(spill.parent.glob(glob.escape(spill.name) + ".claimed-*"))
 
 
+def parse(line: bytes) -> tuple:
+    row = json.loads(line)
+    if not isinstance(row, dict):
+        raise ValueError("not an object")
+    args = insert_args(row)
+    if args[0] == "":  # Postgres refuses every other bad caller: null, not a string, or with a NUL
+        raise ValueError("empty caller")
+    return args
+
+
 async def insert(con, rows: list[tuple[bytes, tuple]], rejects: list[bytes]) -> int:
     """Commit the rows and return how many were new. Halves a failing batch to isolate bad rows."""
     if not rows:
@@ -77,7 +90,7 @@ async def import_file(con, claimed: Path, rejects_path: Path) -> bool:
             rows = []
             for line in lines:
                 try:
-                    rows.append((line, insert_args(json.loads(line))))
+                    rows.append((line, parse(line)))
                 except (ValueError, KeyError, TypeError, RecursionError):
                     rejects.append(line)
             inserted += await insert(con, rows, rejects)

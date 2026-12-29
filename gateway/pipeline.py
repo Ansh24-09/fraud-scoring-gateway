@@ -25,7 +25,7 @@ from .config import Settings
 from .features import FEATURE_NAMES, Event, RedisFeatureStore, request_only_row
 from .ledger import Ledger
 from .rules import hard_checks, rule_score
-from .schemas import AuthRequest, Decision, DecisionPath
+from .schemas import AuthRequest, Decision, DecisionPath, scoped_id
 from .scorer import ModelOverBudget, ModelTimeout, OnnxScorer
 
 log = logging.getLogger("pipeline")
@@ -154,10 +154,12 @@ class Pipeline:
         metrics.STAGE_LATENCY.labels("model").observe(time.perf_counter() - t)
         return p
 
-    async def decide(self, req: AuthRequest) -> dict:
+    async def decide(self, req: AuthRequest, caller: str) -> dict:
         t0 = time.perf_counter()
         ev = Event(
-            txn_id=req.txn_id,
+            # Scoped, or the same ID from two callers on one card would count as one transaction.
+            # The card and merchant windows are shared: fraud on a card shows up across callers.
+            txn_id=scoped_id(caller, req.txn_id),
             card_id=req.card_id,
             merchant_id=req.merchant_id,
             amount=req.amount,
@@ -214,6 +216,7 @@ class Pipeline:
         self.ledger.record(
             {
                 **resp,
+                "caller": caller,
                 "card_id": ev.card_id,
                 "merchant_id": ev.merchant_id,
                 "amount": ev.amount,
