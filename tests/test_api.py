@@ -100,7 +100,7 @@ def test_inline_slow_model_trips_breaker(client):
     # The first calls still return the (late) model answer; once the breaker opens, rules take over.
     assert paths[:5] == ["model"] * 5
     assert paths[5:] == ["rules_fallback"] * 3
-    assert client.get("/healthz").json()["model_breaker"] == "open"
+    assert client.app.state.pipeline.model_breaker.state.name == "open"
 
 
 @pytest.mark.skipif(not HAS_MODEL, reason="run training first")
@@ -113,7 +113,7 @@ def test_slow_model_hard_timeout_then_breaker_opens(thread_client):
         paths.append(r["path"])
         assert r["latency_ms"] < 40, "fallback must respect the budget, not wait for the model"
     assert set(paths) == {"rules_fallback"}
-    assert client.get("/healthz").json()["model_breaker"] == "open"
+    assert client.app.state.pipeline.model_breaker.state.name == "open"
 
 
 def test_chaos_requires_admin_token(client):

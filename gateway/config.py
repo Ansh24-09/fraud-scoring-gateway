@@ -42,6 +42,33 @@ def _env_max_event_age() -> float | None:
         raise ValueError("MAX_EVENT_AGE_S must be a number of seconds, or off") from None
 
 
+def _env_rate_limit() -> float | None:
+    raw = os.getenv("RATE_LIMIT_RPS")
+    if not raw or raw == "off":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError("RATE_LIMIT_RPS must be a number of requests per second, or off") from None
+
+
+def _env_opt_int(name: str) -> int | None:
+    raw = os.getenv(name)
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number") from None
+
+
+# The IDs that are stored, and so must not be real card numbers (see gateway/cardnumbers.py).
+CARD_NUMBER_FIELDS = ("card_id", "txn_id", "merchant_id", "idempotency_key")
+
+
+def _env_card_number_fields() -> frozenset[str]:
+    raw = os.getenv("CARD_NUMBER_FIELDS") or ",".join(CARD_NUMBER_FIELDS)  # empty means the default
+    return frozenset() if raw == "off" else frozenset(x.strip() for x in raw.split(","))
+
+
 def _env_set(name: str, default: str = "") -> frozenset[str]:
     raw = os.getenv(name, default)
     return frozenset(x.strip() for x in raw.split(",") if x.strip())
@@ -68,6 +95,16 @@ class Settings:
 
     # Decisions one worker makes at the same time; further requests get a 503 (see gateway/admission.py).
     max_concurrent_requests: int = field(default_factory=lambda: _env_int("MAX_CONCURRENT_REQUESTS", 16))
+
+    # Requests per second and burst for each caller, in each worker. None means no limit (see gateway/ratelimit.py).
+    rate_limit_rps: float | None = field(default_factory=_env_rate_limit)
+    rate_limit_burst: int | None = field(default_factory=lambda: _env_opt_int("RATE_LIMIT_BURST"))
+    # Limits on request bodies (see gateway/body.py). A valid request is well under 1 kB.
+    max_body_bytes: int = field(default_factory=lambda: _env_int("MAX_BODY_BYTES", 16_384))
+    body_timeout_s: float = field(default_factory=lambda: _env_float("BODY_TIMEOUT_S", 5.0))
+    card_number_fields: frozenset[str] = field(default_factory=_env_card_number_fields)
+    # /docs, /redoc and /openapi.json, which need no key.
+    enable_docs: bool = field(default_factory=lambda: _env_bool("ENABLE_DOCS", False))
 
     # Decision thresholds on the fraud probability. When unset, the thresholds chosen
     # at training time (stored next to the model) are used.
@@ -116,6 +153,17 @@ class Settings:
             raise ValueError("MAX_EVENT_AGE_S must be zero or more seconds, or off")
         if self.max_concurrent_requests < 1:
             raise ValueError("MAX_CONCURRENT_REQUESTS must be 1 or more")
+        rps = self.rate_limit_rps
+        if rps is not None and not (math.isfinite(rps) and rps > 0):
+            raise ValueError("RATE_LIMIT_RPS must be more than 0, or off")
+        if self.rate_limit_burst is not None and self.rate_limit_burst < 1:
+            raise ValueError("RATE_LIMIT_BURST must be 1 or more")
+        if self.max_body_bytes < 1:
+            raise ValueError("MAX_BODY_BYTES must be 1 or more")
+        if not (math.isfinite(self.body_timeout_s) and self.body_timeout_s > 0):
+            raise ValueError("BODY_TIMEOUT_S must be more than 0")
+        if not self.card_number_fields <= set(CARD_NUMBER_FIELDS):
+            raise ValueError(f"CARD_NUMBER_FIELDS must be off, or a list of: {', '.join(CARD_NUMBER_FIELDS)}")
 
 
 def load_settings() -> Settings:

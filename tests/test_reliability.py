@@ -91,7 +91,7 @@ def test_idempotency_outage_does_not_disable_the_model(redis_url):
     with make_client(redis_url, idempotency_redis_url=DEAD_REDIS, breaker_min_calls=3) as c:
         paths = [post(c, txn(f"i{i}", card_id=f"c{i}")).json()["path"] for i in range(5)]
         assert paths == ["model"] * 5
-        assert c.get("/healthz").json()["idempotency_breaker"] == "open"
+        assert c.app.state.idem.breaker.state == State.open
 
 
 def test_decision_is_returned_when_it_cannot_be_stored(client):
@@ -220,7 +220,8 @@ def test_unexpected_feature_error_degrades_and_breaker_recovers(redis_url):
 
 def test_zero_threshold_override_is_honoured(redis_url):
     with make_client(redis_url, review_threshold=0.0, decline_threshold=1.0) as c:
-        assert c.get("/healthz").json()["thresholds"] == {"decline": 1.0, "review": 0.0}
+        p = c.app.state.pipeline
+        assert (p.decline_threshold, p.review_threshold) == (1.0, 0.0)
 
 
 # --- Ledger ------------------------------------------------------------------

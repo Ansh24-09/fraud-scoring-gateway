@@ -25,6 +25,11 @@ IDEMPOTENCY_SKIPPED = Counter(
 AUTH_FAILURES = Counter("fraud_auth_failures_total", "Requests refused for lack of a valid API key", ["reason"])
 CALLER_REQUESTS = Counter("fraud_caller_requests_total", "Authenticated requests by configured caller name", ["caller"])
 SHED = Counter("fraud_shed_total", "Requests refused because the worker was at its concurrency limit")
+RATE_LIMITED = Counter("fraud_rate_limited_total", "Requests refused because the caller sent too many", ["caller"])
+BODY_REFUSED = Counter("fraud_body_refused_total", "Requests refused for a body that is too large or slow", ["reason"])
+CARD_NUMBERS_REFUSED = Counter(
+    "fraud_card_numbers_refused_total", "IDs refused because they look like a real card number", ["caller", "field"]
+)
 LEDGER_WRITTEN = Counter("fraud_ledger_rows_total", "Rows written to the audit ledger")
 LEDGER_SPILLED = Counter("fraud_ledger_spilled_total", "Rows spilled to disk instead of Postgres")
 LEDGER_DROPPED = Counter("fraud_ledger_dropped_total", "Rows lost because the spill file could not be written")
@@ -47,3 +52,5 @@ for _r in (
     FALLBACKS.labels(_r)
 for _r in ("breaker_open", "timeout", "error", "not_stored"):
     IDEMPOTENCY_SKIPPED.labels(_r)
+for _r in ("too_large", "too_slow"):
+    BODY_REFUSED.labels(_r)
