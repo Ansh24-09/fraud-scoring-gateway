@@ -25,6 +25,14 @@ jobs:
         run: >-
           docker run --rm -v "$PWD/deploy/alerts:/alerts:ro" --entrypoint promtool prom/prometheus:v3.13.7
           test rules /alerts/rules.test.yml
+      # The backup tests run pg_dump and pg_restore. The runner's own are newer than the server, and Postgres 16
+      # can't read what they write. Production uses the same image for both.
+      - name: Postgres 16 programs
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y --no-install-recommends postgresql-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
       - run: pytest -q
         env:
           TEST_POSTGRES_DSN: postgresql://fraud:fraud@localhost:5432/fraud
