@@ -20,6 +20,8 @@ IDEMPOTENT_REPLAYS = Counter("fraud_idempotent_replays_total", "Retries answered
 IDEMPOTENCY_SKIPPED = Counter(
     "fraud_idempotency_skipped_total", "Requests decided without duplicate protection", ["reason"]
 )
+AUTH_FAILURES = Counter("fraud_auth_failures_total", "Requests refused for lack of a valid API key", ["reason"])
+CALLER_REQUESTS = Counter("fraud_caller_requests_total", "Authenticated requests by configured caller name", ["caller"])
 LEDGER_WRITTEN = Counter("fraud_ledger_rows_total", "Rows written to the audit ledger")
 LEDGER_SPILLED = Counter("fraud_ledger_spilled_total", "Rows spilled to disk instead of Postgres")
 LEDGER_DROPPED = Counter("fraud_ledger_dropped_total", "Rows lost because the spill file could not be written")

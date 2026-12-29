@@ -13,4 +13,4 @@ COPY models/ models/
 RUN useradd --uid 10001 app && install -d -o app /var/lib/gateway
 USER app
 EXPOSE 8000
-CMD ["sh", "-c", "rm -rf $PROMETHEUS_MULTIPROC_DIR && mkdir -p $PROMETHEUS_MULTIPROC_DIR && exec uvicorn gateway.app:app --host 0.0.0.0 --port 8000 --workers $WORKERS --loop uvloop --http httptools --no-access-log"]
+CMD ["sh", "-c", "rm -rf $PROMETHEUS_MULTIPROC_DIR && mkdir -p $PROMETHEUS_MULTIPROC_DIR && env -u PROMETHEUS_MULTIPROC_DIR python -m gateway.auth && exec uvicorn gateway.app:app --host 0.0.0.0 --port 8000 --workers $WORKERS --loop uvloop --http httptools --no-access-log"]

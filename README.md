@@ -23,6 +23,10 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
                         POST /v1/authorize
                                 │
                 ┌───────────────▼────────────────┐
+                │ caller check: X-API-Key        │──missing/wrong──▶ 401
+                └───────────────┬────────────────┘
+                                │
+                ┌───────────────▼────────────────┐
                 │ idempotency: txn_id (SET NX)   │──replay──▶ stored decision
                 └───────────────┬────────────────┘
                                 │
@@ -55,6 +59,7 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 | Piece | File | What it does |
 |---|---|---|
 | API | `gateway/app.py` | FastAPI app, idempotency, `/healthz`, `/metrics`, `/admin/chaos` |
+| Caller keys | `gateway/apikey.py` | Creates an API key and its `API_KEYS` entry |
 | Pipeline | `gateway/pipeline.py` | Runs the stages above, with budgets and fallbacks |
 | Features | `gateway/features.py` | 16 features. An online Redis Lua version and an offline Python version share one definition. |
 | Rules | `gateway/rules.py` | Hard policy checks, plus the fallback and baseline scorer |
@@ -73,7 +78,7 @@ A payment authorization service that answers **APPROVE / REVIEW / DECLINE** in a
 
 **One decision per transaction, unless Redis is down.** Idempotency is keyed on `txn_id`. An `Idempotency-Key` header is an extra check and can't be used to get a transaction scored again. If the idempotency store is slow or down, the gateway keeps answering without duplicate protection. During that time a retry may be scored twice, and the ledger keeps only the first decision. `fraud_idempotency_skipped_total` counts these requests.
 
-**Event time is checked.** The velocity windows run on the client's `ts`, so one fast clock could delete history that other cards still need. A `ts` more than 5 minutes ahead of the server is refused, and trimming lags the windows by the same margin. Back-dated events are accepted by default because the load test replays old data; set `MAX_EVENT_AGE_S` in production, or they can dodge the velocity checks.
+**Event time is checked.** The velocity windows run on the client's `ts`, so one fast clock could delete history that other cards still need. A `ts` more than 5 minutes ahead of the server is refused, and trimming lags the windows by the same margin. A `ts` more than `MAX_EVENT_AGE_S` old (5 minutes by default) is refused too, because back-dated events could dodge the velocity checks. A late retry of a transaction that was already decided still gets its stored decision. Both get a 422. The load test replays data from January 2026, so it needs `MAX_EVENT_AGE_S=off`; `bench/serve.sh` sets that. Don't turn the limit off in production.
 
 **No training/serving skew.** Training builds features by replaying transactions through `ReferenceFeatureState`, a plain Python version of the exact window rules. `tests/test_features_parity.py` replays the same events through Redis and asserts both versions agree on every feature.
 
@@ -124,7 +129,7 @@ Setup: 2 uvicorn workers, Redis, Postgres ledger and the load generator, all on 
 | 1,000 TPS, model always +5 ms (inline mode) | 30,000 | 0 | 1.7 ms | 78.3 ms | 302.2 ms | 2.6 ms | 99.6% |
 | 2,500 TPS overload | 75,000 | 872 | 7.4 ms | 1,054 ms | 1,993 ms | 36.3 ms | 63.3% |
 
-Each row is one run, saved in `reports/bench/`. They were recorded on 2026-12-18, before the later changes to idempotency, the ledger and feature timeouts, and have not been repeated on this setup since.
+Each row is one run, saved in `reports/bench/`. They were recorded on 2026-12-18, before caller authentication and the later changes to idempotency, the ledger and feature timeouts, and have not been repeated on this setup since.
 
 What these show:
 
@@ -142,15 +147,21 @@ pip install -r requirements-dev.txt
 python -m training.simulate            # writes data/transactions.csv (402k rows)
 python -m training.train               # writes models/fraud_lgbm.onnx, reports/
 
-# 2. Full stack: gateway, Redis, Postgres, Prometheus, Grafana
+# 2. Create a key. This prints the key once, and its API_KEYS entry.
+python -m gateway.apikey demo
+export API_KEYS='demo:<sha256 from the output>'   # for the gateway
+export API_KEY='<key from the output>'            # for the commands below, in the terminal that runs them
+
+# 3. Full stack: gateway, Redis, Postgres, Prometheus, Grafana
 ADMIN_TOKEN=change-me docker compose up --build   # leave ADMIN_TOKEN out to disable /admin/chaos
 # Grafana: http://localhost:3000 (dashboard "Fraud-scoring gateway")
 
-curl -s localhost:8000/v1/authorize -H 'content-type: application/json' -d '{
-  "txn_id":"demo-1","card_id":"c000042","merchant_id":"m00007","amount":42.5,
-  "mcc":1,"country":"IN","card_country":"IN","channel":"pos","ts":1767300000}'
+curl -s localhost:8000/v1/authorize -H "x-api-key: $API_KEY" -H 'content-type: application/json' -d '{
+  "txn_id":"demo-'$(date +%s)'","card_id":"c000042","merchant_id":"m00007","amount":42.5,
+  "mcc":1,"country":"IN","card_country":"IN","channel":"pos","ts":'$(date +%s)'}'
 
-# 3. Load test against a running gateway
+# 4. Load test against a running gateway. It reads the key from API_KEY.
+# The dataset is old, so start the stack with: MAX_EVENT_AGE_S=off docker compose up --build
 python -m bench.loadtest --rps 1500 --seconds 60 --procs 2 --label my_run
 
 # Inject model latency (demonstrates the budget and the breaker)
@@ -158,7 +169,7 @@ curl -X POST localhost:8000/admin/chaos -H 'x-admin-token: change-me' \
      -H 'content-type: application/json' -d '{"delay_ms": 20, "probability": 0.1}'
 ```
 
-Without Docker, start `redis-server` and run `bench/serve.sh`. If `POSTGRES_DSN` is unset, the ledger stays in memory.
+Without Docker, start `redis-server` and run `bench/serve.sh`. It listens on 127.0.0.1 only, accepts old events, and needs no key unless `API_KEYS` is set. If `POSTGRES_DSN` is unset, the ledger stays in memory.
 
 **Tests:** `pytest -q` needs Redis on localhost:6379 (it uses DB 15). Set `TEST_POSTGRES_DSN` to include the Postgres tests. CI runs both on every push.
 
@@ -175,10 +186,27 @@ It is safe while the gateway is running, and safe to repeat: rows already in Pos
 
 Exit codes: `0` everything imported or nothing to import, `1` could not finish (run it again), `2` finished with rejected rows.
 
+## Authentication
+
+Callers of `/v1/authorize` send their key in an `X-API-Key` header. A missing or wrong key gets a 401 before the body is read. The gateway stores only SHA-256 hashes, so its configuration doesn't reveal the keys.
+
+* **Create a key:** `python -m gateway.apikey checkout` prints a new key once, plus its `API_KEYS` entry. Give the key to the caller; it can't be recovered later.
+* **Configure:** set `API_KEYS` to a comma-separated list of `name:sha256hex` entries and restart the gateway. The name identifies the caller in the metrics. A malformed entry stops the gateway from starting.
+* **Rotate:** create a second key with the same name, add its entry next to the old one and restart. Move the caller to the new key, then remove the old entry and restart again.
+* **Run without keys:** `ALLOW_ANONYMOUS=true` turns authentication off, for local development and benchmarks only. The gateway refuses to start if both settings are used, or neither.
+
+`/healthz` and `/metrics` need no key, so that health probes and Prometheus work without one. They show the model version, decision thresholds and caller names, so don't expose them publicly. `/admin/chaos` has its own `X-Admin-Token`.
+
+Keys travel in a header, and the gateway itself speaks plain HTTP. Anywhere outside localhost, put TLS in front of it.
+
+`fraud_auth_failures_total{reason}` counts refused requests and `fraud_caller_requests_total{caller}` counts requests per caller.
+
 ## Configuration
 
 | Env var | Default | Meaning |
 |---|---|---|
+| `API_KEYS` | unset | Callers allowed to use `/v1/authorize`, as comma-separated `name:sha256hex`; see [Authentication](#authentication) |
+| `ALLOW_ANONYMOUS` | `false` | `true` turns authentication off, for local use only; can't be combined with `API_KEYS` |
 | `REDIS_URL` | `redis://localhost:6379/0` | Feature store, and idempotency keys unless the next one is set |
 | `IDEMPOTENCY_REDIS_URL` | unset (uses `REDIS_URL`) | Separate Redis for idempotency keys |
 | `POSTGRES_DSN` | unset (in-memory ledger) | Audit ledger |
@@ -186,7 +214,7 @@ Exit codes: `0` everything imported or nothing to import, `1` could not finish (
 | `FEATURE_BUDGET_MS` / `MODEL_BUDGET_MS` | 4 / 3 | Per-stage latency budgets |
 | `IDEMPOTENCY_BUDGET_MS` | 20 | Budget for each idempotency call |
 | `MAX_CLOCK_SKEW_S` | 300 | How far ahead of the server `ts` may be |
-| `MAX_EVENT_AGE_S` | unset (no limit) | How old `ts` may be; set it in production |
+| `MAX_EVENT_AGE_S` | 300 | How old `ts` may be; `off` removes the limit, for replaying old data |
 | `MODEL_EXECUTION` | `inline` | `inline` or `thread` (hard timeout) |
 | `DECLINE_THRESHOLD` / `REVIEW_THRESHOLD` | from model metadata | Override the trained operating points |
 | `HARD_AMOUNT_LIMIT`, `HARD_VELOCITY_1M` | 10000, 10 | Deterministic caps |
@@ -199,6 +227,7 @@ Exit codes: `0` everything imported or nothing to import, `1` could not finish (
 
 * **The data is synthetic.** The simulator (`training/simulate.py`) models four fraud patterns plus legitimate travel and occasional big purchases. Real data is messier, so treat the model metrics as proof the pipeline works, not as production accuracy. `train.py --data` takes a real CSV with the same columns, for example PaySim or IEEE-CIS mapped to this schema.
 * **One machine.** The load generator shares the CPU with the server. Separate machines would give cleaner tail numbers.
+* **Caller keys are basic.** Every key has the same rights, there are no per-caller rate limits, and adding or removing a key needs a restart. `txn_id` is shared by all callers, so one caller could use up another's IDs. The ledger doesn't record which caller sent a transaction.
 * **Redis Cluster.** Card keys use hash tags, but the merchant window sits in a separate key. On a cluster it would need its own call or a co-located merchant shard.
 * **Explanations.** The reason codes are rule hits. Per-decision SHAP values (TreeSHAP is cheap for this model size) would give better reason codes for disputes.
 * **Model rollout.** Next steps would be shadow scoring of a candidate model against the live one, then a canary by card hash, plus drift monitoring on feature distributions.

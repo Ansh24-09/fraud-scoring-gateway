@@ -8,6 +8,10 @@ services:
       IDEMPOTENCY_REDIS_URL: redis://redis-idempotency:6379/0
       POSTGRES_DSN: postgresql://fraud:fraud@postgres:5432/fraud
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}  # empty disables /admin/chaos
+      # No defaults on purpose: with neither of these set, the gateway refuses to start.
+      API_KEYS: ${API_KEYS:-}
+      ALLOW_ANONYMOUS: ${ALLOW_ANONYMOUS:-false}
+      MAX_EVENT_AGE_S: ${MAX_EVENT_AGE_S:-300}  # "off" to replay the dataset
       WORKERS: "2"
       MODEL_THREADS: "2"
     volumes: ["ledger-spill:/var/lib/gateway"]

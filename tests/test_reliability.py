@@ -24,7 +24,16 @@ TS = 1_767_300_000.0
 
 def make_client(url, **kw):
     # Generous stage budgets, so a slow test machine doesn't cause fallbacks of its own.
-    args = dict(redis_url=url, postgres_dsn=None, feature_budget_ms=200, model_budget_ms=100, idempotency_budget_ms=200)
+    # The shared test transaction has a fixed, old ts; test_auth.py covers authentication and the age default.
+    args = dict(
+        redis_url=url,
+        postgres_dsn=None,
+        feature_budget_ms=200,
+        model_budget_ms=100,
+        idempotency_budget_ms=200,
+        allow_anonymous=True,
+        max_event_age_s=None,
+    )
     args.update(kw)
     return TestClient(build_app(Settings(**args)), raise_server_exceptions=False)
 
